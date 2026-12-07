@@ -1,0 +1,111 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isUser(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.email == 'ganesh@symetricsystems.com' ||
+        request.auth.token.email == 'ganesh123eee@gmail.com' ||
+        (getUserData().get('roles', []).hasAny(['super_admin']))
+      );
+    }
+
+    function isHRAdmin() {
+      return isAuthenticated() && (getUserData().get('roles', []).hasAny(['hr_admin']) || isSuperAdmin());
+    }
+
+    function isReviewer() {
+      return isAuthenticated() && (getUserData().get('roles', []).hasAny(['reviewer']) || isHRAdmin());
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /roles/{id} {
+      allow read: if true;
+      allow write: if true;
+    }
+
+    match /users/{uid} {
+      allow read, write: if true;
+    }
+
+    match /departments/{id} {
+      allow read: if true;
+      allow write: if true; // Insecure, but needed if not using Firebase Auth
+    }
+
+    match /templates/{id} {
+      allow read: if true;
+      allow write: if true;
+    }
+
+    match /assignments/{id} {
+      allow read: if true;
+      allow write: if true;
+    }
+
+    match /submissions/{id} {
+      allow read: if true;
+      allow create: if true;
+      allow update, delete: if true;
+    }
+
+    match /reviews/{id} {
+      allow read: if true;
+      allow write: if true;
+    }
+
+    // Enforce unique deterministic document creation and immutability for audit logs
+    // across production ('auditLogs') and environment-isolated ('auditLogs_*') collections.
+    match /{auditCol}/{id} {
+      allow read: if auditCol.matches('^auditLogs($|_.*)');
+      allow create: if auditCol.matches('^auditLogs($|_.*)')
+                    && !exists(/databases/$(database)/documents/$(auditCol)/$(id))
+                    && request.resource.data.auditKey is string
+                    && request.resource.data.auditKey.size() > 0;
+      allow update: if false;
+      allow delete: if auditCol.matches('^auditLogs($|_.*)');
+    }
+
+    match /notifications/{id} {
+      allow read, write: if true;
+    }
+
+    match /mail/{id} {
+      allow create: if true;
+    }
+
+    match /settings/{id} {
+      allow read, write: if true;
+    }
+
+    match /training_registers/{id} {
+      allow read, write: if true;
+    }
+
+    match /training_register_templates/{id} {
+      allow read, write: if true;
+    }
+
+    // Support environment-isolated and custom collections across environments (excluding auditLogs*)
+    match /{otherCol}/{document=**} {
+      allow read, write: if !otherCol.matches('^auditLogs($|_.*)');
+    }
+  }
+}
