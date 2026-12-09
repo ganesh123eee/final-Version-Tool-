@@ -5,7 +5,7 @@ import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 import fs from "fs";
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, getDoc } from "firebase/firestore";
+import { getFirestore, doc, getDoc, deleteDoc, collection, query, where, getDocs, limit } from "firebase/firestore";
 
 dotenv.config();
 
@@ -66,6 +66,88 @@ async function startServer() {
   // API Routes
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
+  });
+
+  const resolveScopedCol = (baseCollection: string, envId?: string) => {
+    const cleanEnv = String(envId || "production").trim();
+    if (!cleanEnv || cleanEnv === "production") return baseCollection;
+    const sanitized = cleanEnv.replace(/[^a-zA-Z0-9_-]/g, "_");
+    return `${baseCollection}_${sanitized}`;
+  };
+
+  app.delete("/api/training-registers/:id", async (req, res) => {
+    if (!db) {
+      return res.status(500).json({ error: "Database not initialized on server." });
+    }
+    const registerId = String(req.params.id || "").trim();
+    if (!registerId) {
+      return res.status(400).json({ error: "Training register ID is required." });
+    }
+
+    const callerUid = String(req.body?.uid || req.headers["x-user-uid"] || "").trim();
+    const callerEmail = String(req.body?.email || req.headers["x-user-email"] || "").toLowerCase().trim();
+    const envId = String(req.body?.envId || req.query?.envId || req.headers["x-env-id"] || "production").trim();
+
+    if (!callerUid && !callerEmail) {
+      return res.status(401).json({ error: "Unauthorized: caller identity is required." });
+    }
+
+    try {
+      const scopedUsersCol = resolveScopedCol("users", envId);
+      const findCallerDoc = async (colName: string): Promise<Record<string, any> | null> => {
+        if (callerUid) {
+          const byId = await getDoc(doc(db, colName, callerUid));
+          if (byId.exists()) return byId.data() as Record<string, any>;
+          const byUidField = await getDocs(query(collection(db, colName), where("uid", "==", callerUid), limit(1)));
+          if (!byUidField.empty) return byUidField.docs[0].data() as Record<string, any>;
+        }
+        if (callerEmail) {
+          const byEmailId = await getDoc(doc(db, colName, callerEmail));
+          if (byEmailId.exists()) return byEmailId.data() as Record<string, any>;
+          const byEmailField = await getDocs(query(collection(db, colName), where("email", "==", callerEmail), limit(1)));
+          if (!byEmailField.empty) return byEmailField.docs[0].data() as Record<string, any>;
+        }
+        return null;
+      };
+
+      let userData = await findCallerDoc(scopedUsersCol);
+      if (!userData && scopedUsersCol !== "users") {
+        userData = await findCallerDoc("users");
+      }
+
+      if (!userData) {
+        return res.status(403).json({ error: "Forbidden: caller account not found." });
+      }
+      if (userData.status === "inactive") {
+        return res.status(403).json({ error: "Forbidden: inactive users cannot delete training registers." });
+      }
+
+      const resolvedEmail = String(userData.email || callerEmail || "").toLowerCase().trim();
+      const userRoles: string[] = Array.isArray(userData.roles) && userData.roles.length > 0
+        ? userData.roles
+        : userData.role
+        ? [userData.role]
+        : [];
+
+      const isAuthorizedDeleter =
+        resolvedEmail === "ganesh@symetricsystems.com" ||
+        resolvedEmail === "ganesh123eee@gmail.com" ||
+        userRoles.includes("super_admin") ||
+        userRoles.includes("hr_admin");
+
+      if (!isAuthorizedDeleter) {
+        return res.status(403).json({
+          error: "Forbidden: Only Super Admin and HR Admin are permitted to delete training registers."
+        });
+      }
+
+      const scopedRegistersCol = resolveScopedCol("training_registers", envId);
+      await deleteDoc(doc(db, scopedRegistersCol, registerId));
+      return res.json({ status: "ok", id: registerId });
+    } catch (error: any) {
+      console.error("Failed to delete training register on server:", error);
+      return res.status(500).json({ error: error?.message || "Failed to delete training register." });
+    }
   });
 
   const maskEmailOrUser = (val?: string) => {

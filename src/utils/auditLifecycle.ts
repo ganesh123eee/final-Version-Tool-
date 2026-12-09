@@ -16,7 +16,7 @@ import {
   inferAuditReason,
   inferAuditStage as inferDefaultAuditWhen
 } from '../services/firestoreService';
-import { formatAuditTimestamp, formatQuestionnaireVersion } from '../lib/utils';
+import { formatAuditTimestamp, formatDate, formatQuestionnaireVersion, normalizeTimeTo24h } from '../lib/utils';
 
 export interface ResolvedActor {
   uid?: string;
@@ -433,17 +433,17 @@ export function enrichAuditLogEntry(
         } else if (act.includes('created & started') || act.includes('started signing')) {
           const first = matchedReg.attendees?.[0];
           nextAfterFinish = first
-            ? `${first.traineeName}${first.email ? ` (${first.email})` : ''} — Review SOP document & sign`
-            : 'Trainees — Sequential document review & signatures';
+            ? `${first.traineeName}${first.email ? ` (${first.email})` : ''} — Review training register & sign`
+            : 'Trainees — Sequential training register signatures';
         } else if (act.includes('confirmed document review')) {
           nextAfterFinish = `${actor.name} — Digital Signature unlocked (ready to sign)`;
         } else if (act.includes('signed training register')) {
           const slNo = Number(det.slNo || 0);
           const nextAttendee = matchedReg.attendees?.find((a) => a.slNo === slNo + 1);
           if (nextAttendee) {
-            nextAfterFinish = `${nextAttendee.traineeName}${nextAttendee.email ? ` (${nextAttendee.email})` : ''} — Review document & sign`;
+            nextAfterFinish = `${nextAttendee.traineeName}${nextAttendee.email ? ` (${nextAttendee.email})` : ''} — Review training register & sign`;
           } else {
-            nextAfterFinish = `Designated Trainer: ${regTrainer.name}${regTrainer.email ? ` (${regTrainer.email})` : ''} — Review document & provide final sign-off`;
+            nextAfterFinish = `Designated Trainer: ${regTrainer.name}${regTrainer.email ? ` (${regTrainer.email})` : ''} — Review training register & provide final sign-off`;
           }
         } else if (act.includes('completed training register')) {
           nextAfterFinish = 'Quality Team & IT Administration notified — Register Closed & Verified';
@@ -508,7 +508,7 @@ export function enrichAuditLogEntry(
         nextAfterFinish = `Again Trigger 2nd Party: ${candidateActor?.name || targetCandidates.map((t) => t.name).join(', ') || 'Trainee'} — Complete one-time auto re-assessment`;
       } else if (act.includes('assigned') || act.includes('assignment')) {
         const names = targetCandidates.map((t) => t.name).join(', ') || 'Assigned Trainee(s)';
-        nextAfterFinish = `${names} — Start & complete assessment before due date (${matchedAssign?.dueDate || 'N/A'})`;
+        nextAfterFinish = `${names} — Start & complete assessment before due date (${matchedAssign?.dueDate ? formatDate(matchedAssign.dueDate) : 'N/A'})`;
       } else if (act.includes('started assessment')) {
         nextAfterFinish = `${candidateActor?.name || actor.name} — Answer all questions and submit assessment`;
       } else if (act.includes('submitted assessment')) {
@@ -838,7 +838,7 @@ export function buildEvaluationReportLifecycle(params: {
       notifiedOnFinish: assignNotified.length > 0 ? assignNotified : fallbackAssignNotified,
       nextAfterFinish:
         assignCreateLog?.details?.nextStepOwner ||
-        `${targetNames || 'Assigned Candidate(s)'} — Start & complete assessment by Due Date (${assignment?.dueDate || 'N/A'})`,
+        `${targetNames || 'Assigned Candidate(s)'} — Start & complete assessment by Due Date (${assignment?.dueDate ? formatDate(assignment.dueDate) : 'N/A'})`,
       entityType: 'assessment_report',
       entityId,
       entityTitle,
@@ -855,7 +855,7 @@ export function buildEvaluationReportLifecycle(params: {
         assignmentId: assignment?.id || assignCreateLog?.details?.assignmentId,
         assignmentMode: assignment?.type || assignCreateLog?.details?.type || 'individual',
         assignedAssessor: assessorActor ? formatActorInline(assessorActor) : 'N/A',
-        dueDate: assignment?.dueDate || 'N/A',
+        dueDate: assignment?.dueDate ? formatDate(assignment.dueDate) : 'N/A',
         durationLimitMinutes: assignment?.duration || template?.duration || 30,
         attemptLimit: assignment?.attemptLimit || 1,
         againTrigger2ndParty: assignment?.isReassessment ? 'One-Time Auto Re-Assessment' : 'No',
@@ -1126,7 +1126,8 @@ export function buildTrainingRegisterLifecycle(params: {
 }): LifecycleReportSummary {
   const { register, users, logs, templateConfig } = params;
   const entityId = register.id;
-  const entityTitle = `${register.trainingTitle || 'Training Register'} (${register.date})`;
+  const formattedRegDate = formatDate(register.date);
+  const entityTitle = `${register.trainingTitle || 'Training Register'} (${formattedRegDate})`;
 
   const matchedLogs = logs.filter(
     (l) => l.entityId === entityId || l.details?.id === entityId || l.details?.registerId === entityId
@@ -1216,7 +1217,7 @@ export function buildTrainingRegisterLifecycle(params: {
       ? [`${formatActorInline(firstAttendee.actor)} (Email & In-App Invitation)`]
       : normalizeStringList(createLog?.details?.notifiedRecipients).map((item) => sanitizeAuditDisplayText(item)),
     nextAfterFinish: launchedImmediately && firstAttendee
-      ? `${formatActorInline(firstAttendee.actor)} — Review SOP document & provide digital signature`
+      ? `${formatActorInline(firstAttendee.actor)} — Review training register & provide digital signature`
       : `${initiatorActor.name} — Launch Signing Workflow to invite ${firstAttendee?.actor.name || 'first trainee'}`,
     entityType: 'training_register',
     entityId,
@@ -1227,12 +1228,10 @@ export function buildTrainingRegisterLifecycle(params: {
     details: {
       ...(createLog?.details || {}),
       trainingTitle: register.trainingTitle,
-      scheduledDate: register.date,
-      timeWindow: `${register.startTime} - ${register.endTime}`,
+      scheduledDate: formattedRegDate,
+      timeWindow: `${normalizeTimeTo24h(register.startTime) || register.startTime} - ${normalizeTimeTo24h(register.endTime) || register.endTime}`,
       modeOfTraining: register.modeOfTraining,
       designatedTrainer: formatActorInline(trainerActor),
-      sopDocument: `${register.documentTitle || register.trainingTitle} (${[register.documentCode || register.templateDocCode, formatQuestionnaireVersion(register.documentVersion || register.templateVersion)].filter(Boolean).join(' ')})`,
-      mandatoryDocumentReview: register.requireDocumentReview !== false,
       totalAttendees: register.attendees?.length || 0,
       assessmentConducted: register.assessmentConducted
     }
@@ -1260,7 +1259,7 @@ export function buildTrainingRegisterLifecycle(params: {
         ? [`${formatActorInline(firstAttendee.actor)} (Email & In-App Invitation)`]
         : [],
       nextAfterFinish: firstAttendee
-        ? `${formatActorInline(firstAttendee.actor)} — Review SOP document & digitally sign`
+        ? `${formatActorInline(firstAttendee.actor)} — Review training register & digitally sign`
         : 'Trainees — Begin signing sequence',
       entityType: 'training_register',
       entityId,
@@ -1288,7 +1287,7 @@ export function buildTrainingRegisterLifecycle(params: {
         ? [`${formatActorInline(firstAttendee.actor)} (Email & In-App Invitation)`]
         : [],
       nextAfterFinish: firstAttendee
-        ? `${formatActorInline(firstAttendee.actor)} — Review SOP document & digitally sign`
+        ? `${formatActorInline(firstAttendee.actor)} — Review training register & digitally sign`
         : 'Trainees — Begin signing sequence',
       entityType: 'training_register',
       entityId,
@@ -1325,7 +1324,7 @@ export function buildTrainingRegisterLifecycle(params: {
         { ...trainerActor, roleInActivity: 'Designated Trainer' }
       ]),
       notifiedOnFinish: [],
-      nextAfterFinish: `${formatActorInline(openActor)} — Review SOP material and proceed to signature`,
+      nextAfterFinish: `${formatActorInline(openActor)} — Review training register and proceed to signature`,
       entityType: 'training_register',
       entityId,
       entityTitle,
@@ -1354,7 +1353,7 @@ export function buildTrainingRegisterLifecycle(params: {
           { ...trainerActor, roleInActivity: 'Designated Trainer' }
         ]),
         notifiedOnFinish: [],
-        nextAfterFinish: `${formatActorInline(openActor)} — Complete document review and sign register`,
+        nextAfterFinish: `${formatActorInline(openActor)} — Review training register and sign`,
         entityType: 'training_register',
         entityId,
         entityTitle,
@@ -1457,13 +1456,13 @@ export function buildTrainingRegisterLifecycle(params: {
         ]),
         notifiedOnFinish: signNotified,
         nextAfterFinish: nextAttendeeEntry
-          ? `${nextTargetLabel} — Review SOP document & sign`
-          : `${nextTargetLabel} — Review SOP document & provide final Trainer sign-off`,
+          ? `${nextTargetLabel} — Review training register & sign`
+          : `${nextTargetLabel} — Review training register & provide final Trainer sign-off`,
         entityType: 'training_register',
         entityId,
         entityTitle,
         source: signLog ? 'audit_log' : 'record_state',
-        summary: `${attendeeActor.name} digitally signed attendance on ${attendee.signedDate || register.date}. Handed off to ${nextTargetLabel}.`,
+        summary: `${attendeeActor.name} digitally signed attendance on ${formatDate(attendee.signedDate || register.date)}. Handed off to ${nextTargetLabel}.`,
         changes: (signLog?.changes || [
           { field: `${attendeeActor.name} Signature`, from: 'pending', to: 'signed' }
         ]).map((c) => ({ ...c, field: sanitizeAuditDisplayText(c.field) })),
@@ -1553,7 +1552,7 @@ export function buildTrainingRegisterLifecycle(params: {
       entityId,
       entityTitle,
       source: trainerCompleteLog ? 'audit_log' : 'record_state',
-      summary: `Training Register closed & verified by Trainer ${trainerActor.name} on ${register.trainerSignedDate || register.date}. QA & IT teams notified.`,
+      summary: `Training Register closed & verified by Trainer ${trainerActor.name} on ${formatDate(register.trainerSignedDate || register.date)}. QA & IT teams notified.`,
       changes: trainerCompleteLog?.changes || [
         { field: 'Workflow Status', from: 'awaiting_trainer', to: 'completed' }
       ],
@@ -1616,7 +1615,7 @@ export function buildTrainingRegisterLifecycle(params: {
       : register.workflowStatus === 'awaiting_trainer'
       ? `Next: Designated Trainer (${formatActorInline(trainerActor)}) to complete final sign-off.`
       : pendingAttendee
-      ? `Next: ${formatActorInline(pendingAttendee.actor)} to review SOP & sign.`
+      ? `Next: ${formatActorInline(pendingAttendee.actor)} to review training register & sign.`
       : `Next: ${initiatorActor.name} to launch signing workflow.`;
 
   return {

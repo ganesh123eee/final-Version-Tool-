@@ -22,8 +22,6 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { firestoreService } from '../services/firestoreService';
 import { trainingRegisterService } from '../services/trainingRegisterService';
 import { useAuth } from '../contexts/AuthContext';
@@ -33,7 +31,6 @@ import { drawPdfBrandingHeader } from '../utils/pdfBranding';
 import { BrandLogo } from '../components/BrandLogo';
 import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
 import { buildEvaluationReportLifecycle, LifecycleReportSummary, matchesSubmissionOrAssignmentLog } from '../utils/auditLifecycle';
-import { appendFinalAuditReportPagesToDoc, generateFinalAuditReportPdf } from '../utils/finalAuditReportPdf';
 
 type TabType = 'active' | 'results' | 'reports'; // Keeping for type safety if needed elsewhere, but activeTab is removed
 
@@ -269,7 +266,10 @@ export default function MyAssessments() {
   const handleDownloadRowAuditPdf = async (item: ResultItem) => {
     setExportingAuditPdf(true);
     try {
-      const summary = await buildResultLifecycleForItem(item);
+      const [summary, { generateFinalAuditReportPdf }] = await Promise.all([
+        buildResultLifecycleForItem(item),
+        import('../utils/finalAuditReportPdf')
+      ]);
       await generateFinalAuditReportPdf(summary, branding);
       toast.success('Final Audit Report PDF downloaded');
     } catch (err) {
@@ -293,10 +293,12 @@ export default function MyAssessments() {
       const template = item.template;
       const assignment = item.assignment;
 
-      // Fetch additional data needed for the report
-      const [reviewer, dept] = await Promise.all([
+      // Fetch additional data and PDF libs in parallel
+      const [reviewer, dept, { jsPDF }, { default: autoTable }] = await Promise.all([
         firestoreService.getDocument<UserType>('users', evaluation.reviewerId),
-        user?.departmentId ? firestoreService.getDocument<Department>('departments', user.departmentId) : Promise.resolve(null)
+        user?.departmentId ? firestoreService.getDocument<Department>('departments', user.departmentId) : Promise.resolve(null),
+        import('jspdf'),
+        import('jspdf-autotable')
       ]);
 
       const doc = new jsPDF();
@@ -505,7 +507,10 @@ export default function MyAssessments() {
       const templateName = (template?.name || 'Assessment').replace(/\s+/g, '_');
 
       if (withFinalAuditReport) {
-        const lifecycleSummary = await buildResultLifecycleForItem(item);
+        const [lifecycleSummary, { appendFinalAuditReportPagesToDoc }] = await Promise.all([
+          buildResultLifecycleForItem(item),
+          import('../utils/finalAuditReportPdf')
+        ]);
         await appendFinalAuditReportPagesToDoc(doc, lifecycleSummary, branding, {
           startOnNewPage: true
         });
@@ -1085,6 +1090,7 @@ export default function MyAssessments() {
                   onClick={async () => {
                     setExportingAuditPdf(true);
                     try {
+                      const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
                       await generateFinalAuditReportPdf(resultLifecycleSummary, branding);
                       toast.success('Final Audit Report PDF downloaded');
                     } catch (err) {

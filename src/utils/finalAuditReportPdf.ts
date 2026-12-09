@@ -1,5 +1,5 @@
-import { jsPDF } from 'jspdf';
-import { formatAuditTimestamp, formatIsoDateOnly, normalizeSyMetricText } from '../lib/utils';
+import type { jsPDF } from 'jspdf';
+import { formatAuditTimestamp, formatDate, formatIsoDateOnly, normalizeSyMetricText } from '../lib/utils';
 import {
   EnrichedAuditLog,
   formatCompactAuditChanges,
@@ -265,6 +265,7 @@ async function renderFinalAuditReportDocument(
   filename: string,
   branding?: BrandingInfo
 ): Promise<void> {
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   await renderFinalAuditReportIntoDoc(doc, data, branding, { startOnNewPage: false });
   doc.save(filename);
@@ -298,10 +299,10 @@ function buildAuditReportDataFromSummary(summary: LifecycleReportSummary): Audit
 
   return {
     title: sanitizeAuditDisplayText(summary.entityTitle || 'Audit Report'),
-    createdDate: formatIsoDateOnly(summary.initiatedBy.timestamp || summary.events[0]?.timestamp),
+    createdDate: formatDate(summary.initiatedBy.timestamp || summary.events[0]?.timestamp),
     initiatedByDisplay: initiatorParts.join(' '),
     status: sanitizeAuditDisplayText(summary.currentStatus),
-    generatedDate: formatIsoDateOnly(new Date()),
+    generatedDate: formatDate(new Date()),
     rows
   };
 }
@@ -344,10 +345,10 @@ function buildAuditReportDataFromLogs(
 
   return {
     title: reportTitle,
-    createdDate: first?.timestamp ? formatIsoDateOnly(first.timestamp) : formatIsoDateOnly(new Date()),
+    createdDate: first?.timestamp ? formatDate(first.timestamp) : formatDate(new Date()),
     initiatedByDisplay: initiatorParts.join(' '),
     status: sanitizeAuditDisplayText(status || `${rows.length} Verified Audit Event${rows.length === 1 ? '' : 's'}`),
-    generatedDate: formatIsoDateOnly(new Date()),
+    generatedDate: formatDate(new Date()),
     rows
   };
 }
@@ -437,10 +438,10 @@ export async function generateSingleActivityAuditReportPdf(
   await renderFinalAuditReportDocument(
     {
       title,
-      createdDate: formatIsoDateOnly(log.timestamp),
+      createdDate: formatDate(log.timestamp),
       initiatedByDisplay: initiatorParts.join(' '),
       status: `${log.stage} • ${log.resolvedEntityType.replace(/_/g, ' ').toUpperCase()}`,
-      generatedDate: formatIsoDateOnly(new Date()),
+      generatedDate: formatDate(new Date()),
       rows: [
         {
           step: 1,

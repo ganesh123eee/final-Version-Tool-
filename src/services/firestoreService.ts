@@ -13,13 +13,58 @@ import {
   Timestamp,
   getDocFromServer,
   limit,
-  runTransaction
+  runTransaction,
+  writeBatch
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { environmentService } from './environmentService';
 
 const inFlightAuditKeys = new Map<string, Promise<void>>();
 const completedAuditKeys = new Set<string>();
+
+const REFERENCE_COLLECTIONS = new Set([
+  'users',
+  'departments',
+  'roles',
+  'templates',
+  'training_register_templates',
+  'settings'
+]);
+const REFERENCE_TTL_MS = 60_000;
+const TRANSACTION_TTL_MS = 8_000;
+
+const docCache = new Map<string, { data: any; expiresAt: number }>();
+const inFlightDocs = new Map<string, Promise<any>>();
+const colCache = new Map<string, { data: any[]; expiresAt: number }>();
+const inFlightCols = new Map<string, Promise<any[]>>();
+const bootstrappedEnvs = new Set<string>();
+const bootstrappedRolesEnvs = new Set<string>();
+const inFlightBootstraps = new Map<string, Promise<void>>();
+
+function getTtlForPath(basePath: string): number {
+  return REFERENCE_COLLECTIONS.has(basePath) ? REFERENCE_TTL_MS : TRANSACTION_TTL_MS;
+}
+
+function canDeleteTrainingRegisterLocally(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const raw = window.localStorage.getItem('assesspro_user_session');
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    const email = String(parsed?.email || '').toLowerCase().trim();
+    if (email === 'ganesh@symetricsystems.com' || email === 'ganesh123eee@gmail.com') {
+      return true;
+    }
+    const roles: string[] = Array.isArray(parsed?.roles) && parsed.roles.length > 0
+      ? parsed.roles
+      : parsed?.role
+      ? [parsed.role]
+      : [];
+    return roles.includes('super_admin') || roles.includes('hr_admin');
+  } catch {
+    return true;
+  }
+}
 
 function buildAuditKey(params: {
   recordId?: string;
@@ -227,10 +272,10 @@ export function inferAuditReason(action: string, module: string, details: any = 
   if (act.includes('login')) return 'To authenticate into the portal and start an authorized user session.';
   if (act.includes('logout')) return 'To securely end the active user session.';
   if (act.includes('opened training register')) {
-    return 'Mandatory pre-signature inspection: register opened on screen so the signer reviews training details and reference SOP before signing.';
+    return 'Mandatory pre-signature inspection: register opened on screen so the signer reviews training details before signing.';
   }
   if (act.includes('document reviewed')) {
-    return 'Mandatory compliance step before digital sign-off to verify the training document was read and understood.';
+    return 'Mandatory compliance step before digital sign-off to verify the training details were reviewed.';
   }
   if (act.includes('attendee signed')) {
     return 'Sequential trainee sign-off confirming attendance and understanding of the training session.';
@@ -322,31 +367,126 @@ export const firestoreService = {
     const scopedPath = environmentService.getScopedCollectionName(path);
     return collection(db, scopedPath);
   },
-  async getDocument<T>(path: string, id: string): Promise<T | null> {
+  invalidateCache(path?: string, id?: string) {
+    if (!path) {
+      docCache.clear();
+      colCache.clear();
+      return;
+    }
+    if (path === 'settings') {
+      if (id) {
+        const scoped = environmentService.getScopedDocPath(path, id);
+        docCache.delete(`${scoped.collection}/${scoped.docId}`);
+      } else {
+        for (const k of Array.from(docCache.keys())) {
+          if (k.startsWith('settings/')) docCache.delete(k);
+        }
+      }
+      return;
+    }
+    const scopedColPath = environmentService.getScopedCollectionName(path);
+    colCache.delete(scopedColPath);
+    if (id) {
+      docCache.delete(`${scopedColPath}/${id}`);
+    } else {
+      const prefix = `${scopedColPath}/`;
+      for (const k of Array.from(docCache.keys())) {
+        if (k.startsWith(prefix)) docCache.delete(k);
+      }
+    }
+  },
+
+  async getDocument<T>(path: string, id: string, options?: { forceRefresh?: boolean }): Promise<T | null> {
     if (!id) {
       console.error(`getDocument called with missing ID for path: ${path}`);
       return null;
     }
-    try {
-      const docRef = this.resolveDocRef(path, id);
-      const docSnap = await getDoc(docRef);
-      return docSnap.exists() ? ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T) : null;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `${path}/${id}`);
-      return null;
+    const docRef = this.resolveDocRef(path, id);
+    const cacheKey = docRef.path;
+    const now = Date.now();
+
+    if (!options?.forceRefresh) {
+      const cached = docCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.data as T | null;
+      }
+      const pending = inFlightDocs.get(cacheKey);
+      if (pending) {
+        return (await pending) as T | null;
+      }
     }
+
+    const task = (async () => {
+      try {
+        const docSnap = await getDoc(docRef);
+        const result = docSnap.exists()
+          ? ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T)
+          : null;
+        docCache.set(cacheKey, { data: result, expiresAt: Date.now() + getTtlForPath(path) });
+        return result;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, `${path}/${id}`);
+        return null;
+      } finally {
+        inFlightDocs.delete(cacheKey);
+      }
+    })();
+
+    inFlightDocs.set(cacheKey, task);
+    return task;
   },
 
-  async getCollection<T>(path: string, constraints: any[] = []): Promise<T[]> {
-    try {
-      const colRef = this.resolveColRef(path);
-      const q = query(colRef, ...constraints);
-      const querySnapshot = await getDocs(q);
-      return querySnapshot.docs.map(doc => ({ ...(doc.data() as Record<string, any>), id: doc.id } as T));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+  async getCollection<T>(
+    path: string,
+    constraints: any[] = [],
+    options?: { forceRefresh?: boolean }
+  ): Promise<T[]> {
+    const colRef = this.resolveColRef(path);
+    const isUnfiltered = constraints.length === 0;
+    const cacheKey = colRef.path;
+    const now = Date.now();
+
+    if (isUnfiltered && !options?.forceRefresh) {
+      const cached = colCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.data as T[];
+      }
+      const pending = inFlightCols.get(cacheKey);
+      if (pending) {
+        return (await pending) as T[];
+      }
     }
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const task = (async () => {
+      try {
+        const q = isUnfiltered ? colRef : query(colRef, ...constraints);
+        const querySnapshot = await getDocs(q);
+        const rows = querySnapshot.docs.map(
+          (docSnap) => ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T)
+        );
+        if (isUnfiltered) {
+          colCache.set(cacheKey, { data: rows, expiresAt: Date.now() + getTtlForPath(path) });
+        }
+        const elapsed = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+        if (elapsed > 400) {
+          console.info(`[Perf] firestore.getCollection(${path}${isUnfiltered ? '' : ', filtered'}) -> ${rows.length} docs in ${elapsed}ms`);
+        }
+        return rows;
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, path);
+        return [];
+      } finally {
+        if (isUnfiltered) {
+          inFlightCols.delete(cacheKey);
+        }
+      }
+    })();
+
+    if (isUnfiltered) {
+      inFlightCols.set(cacheKey, task);
+    }
+    return task;
   },
 
   async createDocument<T>(path: string, data: any, id?: string): Promise<string> {
@@ -359,10 +499,12 @@ export const firestoreService = {
       if (id) {
         const docRef = this.resolveDocRef(path, id);
         await setDoc(docRef, cleanData);
+        this.invalidateCache(path, id);
         return id;
       } else {
         const colRef = this.resolveColRef(path);
         const docRef = await addDoc(colRef, cleanData);
+        this.invalidateCache(path, docRef.id);
         return docRef.id;
       }
     } catch (error) {
@@ -383,6 +525,7 @@ export const firestoreService = {
         updatedAt: new Date().toISOString()
       });
       await updateDoc(docRef, cleanData);
+      this.invalidateCache(path, id);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `${path}/${id}`);
     }
@@ -393,9 +536,13 @@ export const firestoreService = {
       console.error(`deleteDocument called with missing ID for path: ${path}`);
       return;
     }
+    if (path === 'training_registers' && !canDeleteTrainingRegisterLocally()) {
+      throw new Error('Forbidden: Only Super Admin and HR Admin can delete training registers.');
+    }
     try {
       const docRef = this.resolveDocRef(path, id);
       await deleteDoc(docRef);
+      this.invalidateCache(path, id);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `${path}/${id}`);
     }
@@ -549,6 +696,7 @@ export const firestoreService = {
           if (oldest) completedAuditKeys.delete(oldest);
         }
         completedAuditKeys.add(auditKey);
+        this.invalidateCache('auditLogs');
       })();
 
       inFlightAuditKeys.set(auditKey, writeTask);
@@ -605,9 +753,14 @@ export const firestoreService = {
       }
     }
 
-    if (toDelete.length > 0) {
-      await Promise.all(toDelete.map((ref) => deleteDoc(ref)));
+    for (let i = 0; i < toDelete.length; i += 450) {
+      const batch = writeBatch(db);
+      for (const ref of toDelete.slice(i, i + 450)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
     }
+    this.invalidateCache('auditLogs');
     return { scanned: docs.length, removed: toDelete.length };
   },
 
@@ -618,24 +771,27 @@ export const firestoreService = {
       try {
         const colRef = this.resolveColRef(colName);
         const snapshot = await getDocs(colRef);
-        console.log(`Clearing ${snapshot.size} documents from ${colRef.path}...`);
-        
-        const deletePromises = snapshot.docs.map(doc => deleteDoc(doc.ref));
-        await Promise.all(deletePromises);
-        console.log(`Successfully cleared ${colRef.path}.`);
+        for (let i = 0; i < snapshot.docs.length; i += 450) {
+          const batch = writeBatch(db);
+          for (const d of snapshot.docs.slice(i, i + 450)) {
+            batch.delete(d.ref);
+          }
+          await batch.commit();
+        }
+        this.invalidateCache(colName);
       } catch (error) {
         console.error(`Failed to clear collection ${colName}:`, error);
-        // Don't throw here, try to clear other collections
       }
     }
   },
 
   async bootstrapRoles() {
+    const envId = environmentService.getEnvironmentId();
+    if (bootstrappedRolesEnvs.has(envId)) return;
     try {
       const rolesCol = this.resolveColRef('roles');
-      const rolesSnap = await getDocs(rolesCol);
+      const rolesSnap = await getDocs(query(rolesCol, limit(1)));
       if (rolesSnap.empty) {
-        console.log(`Bootstrapping default roles for environment ${rolesCol.path}...`);
         const defaultRoles = [
           {
             id: 'super_admin',
@@ -674,15 +830,19 @@ export const firestoreService = {
           }
         ];
 
+        const batch = writeBatch(db);
+        const nowIso = new Date().toISOString();
         for (const role of defaultRoles) {
-          await setDoc(doc(rolesCol, role.id), {
+          batch.set(doc(rolesCol, role.id), {
             ...role,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
+            createdAt: nowIso,
+            updatedAt: nowIso
           });
         }
-        console.log('Roles bootstrap complete.');
+        await batch.commit();
+        this.invalidateCache('roles');
       }
+      bootstrappedRolesEnvs.add(envId);
     } catch (error) {
       console.error('Roles bootstrap failed:', error);
       handleFirestoreError(error, OperationType.LIST, 'roles');
@@ -690,96 +850,118 @@ export const firestoreService = {
   },
 
   async bootstrap() {
-    try {
-      const envId = environmentService.getEnvironmentId();
-      console.log(`Bootstrapping for environment: ${envId}`);
+    const envId = environmentService.getEnvironmentId();
+    if (bootstrappedEnvs.has(envId)) return;
+    const pending = inFlightBootstraps.get(envId);
+    if (pending) return pending;
 
-      // Bootstrap roles first
-      await this.bootstrapRoles();
+    const task = (async () => {
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      try {
+        await this.bootstrapRoles();
 
-      const usersCol = this.resolveColRef('users');
-      const usersSnap = await getDocs(query(usersCol, limit(1)));
-      if (usersSnap.empty) {
-        console.log(`Bootstrapping initial users for environment ${envId}...`);
-        
-        let copied = false;
-        if (envId !== 'production') {
-          try {
-            const primaryUsers = await getDocs(collection(db, 'users'));
-            if (!primaryUsers.empty) {
-              for (const uDoc of primaryUsers.docs) {
-                await setDoc(doc(usersCol, uDoc.id), uDoc.data());
-              }
-              copied = true;
-              console.log(`Cloned ${primaryUsers.size} users to isolated environment ${envId}`);
-            }
-          } catch (e) {
-            console.warn('Could not copy users from primary collection:', e);
-          }
-        }
-
-        if (!copied) {
-          const adminEmails = ['ganesh@symetricsystems.com', 'ganesh123eee@gmail.com'];
-          for (const email of adminEmails) {
-            await setDoc(doc(usersCol, email), {
-              uid: email,
-              email: email,
-              displayName: 'Super Admin',
-              role: 'super_admin',
-              roles: ['super_admin'],
-              status: 'active',
-              password: 'admin', // Default password
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString()
-            });
-          }
-        }
-      }
-
-      // If templates in this environment are empty and we are on an isolated environment, copy default templates
-      if (envId !== 'production') {
+        const usersCol = this.resolveColRef('users');
         const templatesCol = this.resolveColRef('templates');
-        const templatesSnap = await getDocs(query(templatesCol, limit(1)));
-        if (templatesSnap.empty) {
+        const brandingDocRef = this.resolveDocRef('settings', 'branding');
+
+        const [usersSnap, templatesSnap, brandingSnap] = await Promise.all([
+          getDocs(query(usersCol, limit(1))),
+          envId !== 'production' ? getDocs(query(templatesCol, limit(1))) : Promise.resolve(null),
+          getDoc(brandingDocRef)
+        ]);
+
+        if (usersSnap.empty) {
+          let copied = false;
+          if (envId !== 'production') {
+            try {
+              const primaryUsers = await getDocs(collection(db, 'users'));
+              if (!primaryUsers.empty) {
+                for (let i = 0; i < primaryUsers.docs.length; i += 450) {
+                  const batch = writeBatch(db);
+                  for (const uDoc of primaryUsers.docs.slice(i, i + 450)) {
+                    batch.set(doc(usersCol, uDoc.id), uDoc.data());
+                  }
+                  await batch.commit();
+                }
+                copied = true;
+              }
+            } catch (e) {
+              console.warn('Could not copy users from primary collection:', e);
+            }
+          }
+
+          if (!copied) {
+            const adminEmails = ['ganesh@symetricsystems.com', 'ganesh123eee@gmail.com'];
+            const batch = writeBatch(db);
+            const nowIso = new Date().toISOString();
+            for (const email of adminEmails) {
+              batch.set(doc(usersCol, email), {
+                uid: email,
+                email: email,
+                displayName: 'Super Admin',
+                role: 'super_admin',
+                roles: ['super_admin'],
+                status: 'active',
+                password: 'admin',
+                createdAt: nowIso,
+                updatedAt: nowIso
+              });
+            }
+            await batch.commit();
+          }
+          this.invalidateCache('users');
+        }
+
+        if (envId !== 'production' && templatesSnap && templatesSnap.empty) {
           try {
             const primaryTemplates = await getDocs(collection(db, 'templates'));
-            for (const tDoc of primaryTemplates.docs) {
-              await setDoc(doc(templatesCol, tDoc.id), tDoc.data());
+            for (let i = 0; i < primaryTemplates.docs.length; i += 450) {
+              const batch = writeBatch(db);
+              for (const tDoc of primaryTemplates.docs.slice(i, i + 450)) {
+                batch.set(doc(templatesCol, tDoc.id), tDoc.data());
+              }
+              await batch.commit();
             }
-            console.log(`Cloned ${primaryTemplates.size} initial templates to isolated environment ${envId}`);
+            this.invalidateCache('templates');
           } catch (e) {
             console.warn('Could not copy templates from primary collection:', e);
           }
         }
-      }
-      
-      // Also bootstrap branding if not already configured for this environment
-      const brandingDocRef = this.resolveDocRef('settings', 'branding');
-      const brandingSnap = await getDoc(brandingDocRef);
-      if (!brandingSnap.exists()) {
-        let initialBranding = {
-          appName: 'AssessPro',
-          companyName: 'SyMetric Systems',
-          logoUrl: '/logo.svg',
-          primaryColor: '#0f172a',
-          updatedAt: new Date().toISOString()
-        };
-        try {
-          const primaryBranding = await getDoc(doc(db, 'settings', 'branding'));
-          if (primaryBranding.exists()) {
-            initialBranding = { ...initialBranding, ...primaryBranding.data(), updatedAt: new Date().toISOString() };
+
+        if (!brandingSnap.exists()) {
+          let initialBranding = {
+            appName: 'AssessPro',
+            companyName: 'SyMetric Systems',
+            logoUrl: '/logo.svg',
+            primaryColor: '#0f172a',
+            updatedAt: new Date().toISOString()
+          };
+          try {
+            const primaryBranding = await getDoc(doc(db, 'settings', 'branding'));
+            if (primaryBranding.exists()) {
+              initialBranding = { ...initialBranding, ...primaryBranding.data(), updatedAt: new Date().toISOString() };
+            }
+          } catch (e) {
+            console.warn('Could not copy branding from primary collection:', e);
           }
-        } catch (e) {
-          console.warn('Could not copy branding from primary collection:', e);
+
+          await setDoc(brandingDocRef, initialBranding);
+          this.invalidateCache('settings', 'branding');
         }
 
-        await setDoc(brandingDocRef, initialBranding);
+        bootstrappedEnvs.add(envId);
+        const elapsed = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+        console.info(`[Perf] bootstrap(${envId}) completed in ${elapsed}ms`);
+      } catch (error) {
+        console.error('Bootstrap failed:', error);
+        handleFirestoreError(error, OperationType.WRITE, 'users');
+      } finally {
+        inFlightBootstraps.delete(envId);
       }
-      console.log('Bootstrap complete.');
-    } catch (error) {
-      console.error('Bootstrap failed:', error);
-      handleFirestoreError(error, OperationType.WRITE, 'users');
-    }
+    })();
+
+    inFlightBootstraps.set(envId, task);
+    return task;
   },
 
   async resetTransactionData() {
@@ -797,10 +979,16 @@ export const firestoreService = {
       for (const colName of collectionsToClear) {
         const colRef = this.resolveColRef(colName);
         const snap = await getDocs(colRef);
-        for (const docSnap of snap.docs) {
-          await deleteDoc(doc(colRef, docSnap.id));
-          deletedCount++;
+        for (let i = 0; i < snap.docs.length; i += 450) {
+          const batch = writeBatch(db);
+          const slice = snap.docs.slice(i, i + 450);
+          for (const docSnap of slice) {
+            batch.delete(doc(colRef, docSnap.id));
+            deletedCount++;
+          }
+          await batch.commit();
         }
+        this.invalidateCache(colName);
       }
 
       return { success: true, deletedCount };

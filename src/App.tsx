@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, Link, useLocation, useNavigate } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
@@ -15,39 +15,48 @@ import {
   Menu,
   X,
   Settings,
-  ShieldCheck,
   Building2,
   Shield,
   CheckCircle2,
   AlertCircle,
   Info,
-  ArrowLeft
+  ArrowLeft,
+  BookOpen,
+  ShieldAlert
 } from 'lucide-react';
 import { cn, formatDate } from './lib/utils';
 import { firestoreService, query, where, orderBy, limit } from './services/firestoreService';
 import { notificationService, isNotificationUnread, NotificationRecord } from './services/notificationService';
-import Dashboard from './pages/Dashboard';
-import TemplateList from './pages/TemplateList';
-import TemplateEditor from './pages/TemplateEditor';
-import AssignmentList from './pages/AssignmentList';
-import AssignmentForm from './pages/AssignmentForm';
-import SubmissionList from './pages/SubmissionList';
-import EvaluationForm from './pages/EvaluationForm';
-import AssessmentPortal from './pages/AssessmentPortal';
-import UserManagement from './pages/UserManagement';
-import RoleManagement from './pages/RoleManagement';
-import DepartmentManagement from './pages/DepartmentManagement';
-import AuditLogs from './pages/AuditLogs';
-import Reports from './pages/Reports';
 import { BrandLogo } from './components/BrandLogo';
-import MyAssessments from './pages/MyAssessments';
-import BrandingSettings from './pages/BrandingSettings';
-import TrainingRegisterList from './pages/TrainingRegisterList';
-import TrainingRegisterDetail from './pages/TrainingRegisterDetail';
-import { BookOpen, ShieldAlert } from 'lucide-react';
 import { Permission } from './types';
-
 import { Login } from './components/Login';
+
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const TemplateList = lazy(() => import('./pages/TemplateList'));
+const TemplateEditor = lazy(() => import('./pages/TemplateEditor'));
+const AssignmentList = lazy(() => import('./pages/AssignmentList'));
+const AssignmentForm = lazy(() => import('./pages/AssignmentForm'));
+const SubmissionList = lazy(() => import('./pages/SubmissionList'));
+const EvaluationForm = lazy(() => import('./pages/EvaluationForm'));
+const AssessmentPortal = lazy(() => import('./pages/AssessmentPortal'));
+const UserManagement = lazy(() => import('./pages/UserManagement'));
+const RoleManagement = lazy(() => import('./pages/RoleManagement'));
+const DepartmentManagement = lazy(() => import('./pages/DepartmentManagement'));
+const AuditLogs = lazy(() => import('./pages/AuditLogs'));
+const Reports = lazy(() => import('./pages/Reports'));
+const MyAssessments = lazy(() => import('./pages/MyAssessments'));
+const BrandingSettings = lazy(() => import('./pages/BrandingSettings'));
+const TrainingRegisterList = lazy(() => import('./pages/TrainingRegisterList'));
+const TrainingRegisterDetail = lazy(() => import('./pages/TrainingRegisterDetail'));
+
+const RouteLoader = () => (
+  <div className="flex items-center justify-center min-h-[320px]">
+    <div className="flex flex-col items-center gap-2.5">
+      <div className="w-7 h-7 border-2 border-slate-200 border-t-primary rounded-full animate-spin" />
+      <p className="text-xs font-medium text-slate-500">Loading view...</p>
+    </div>
+  </div>
+);
 
 const SidebarItem = ({ 
   to, 
@@ -114,12 +123,11 @@ const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
         <SidebarItem to="/my-assessments" icon={ClipboardList} label="My Assessments" active={location.pathname === "/my-assessments"} onClick={onClose} />
         <SidebarItem to="/training-registers" icon={BookOpen} label="Training Registers" active={location.pathname.startsWith("/training-registers")} onClick={onClose} />
 
-        {(hasPermission('manage_templates') || hasPermission('manage_assignments') || hasPermission('manage_training_registers')) && (
+        {(hasPermission('manage_templates') || hasPermission('manage_assignments')) && (
           <>
             <div className="pt-4 pb-1.5 px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Management</div>
             {hasPermission('manage_templates') && <SidebarItem to="/templates" icon={FileText} label="Templates" active={location.pathname.startsWith("/templates")} onClick={onClose} />}
             {hasPermission('manage_assignments') && <SidebarItem to="/assignments" icon={ClipboardList} label="Assignments" active={location.pathname.startsWith("/assignments")} onClick={onClose} />}
-            {hasPermission('manage_training_registers') && <SidebarItem to="/training-registers" icon={BookOpen} label="Training Register" active={location.pathname.startsWith("/training-registers")} onClick={onClose} />}
           </>
         )}
 
@@ -510,43 +518,47 @@ export default function App() {
     <>
       <Toaster position="top-right" richColors />
       <Router>
-        <Routes>
-          {/* Public Assessment Link - Now Protected to ensure identity */}
-          <Route path="/portal/:assignmentId" element={
-            <ProtectedRoute>
-              <AssessmentPortal />
-            </ProtectedRoute>
-          } />
-          
-          {/* Protected Routes */}
-          <Route path="/*" element={
-            <ProtectedRoute>
-              <MainLayout>
-                <Routes>
-                  <Route path="/" element={<ProtectedRoute requiredPermissions={['view_dashboard']} fallbackPath="/my-assessments"><Dashboard /></ProtectedRoute>} />
-                  <Route path="/my-assessments" element={<MyAssessments />} />
-                  <Route path="/templates" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateList /></ProtectedRoute>} />
-                  <Route path="/templates/new" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
-                  <Route path="/templates/edit/:id" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
-                  <Route path="/assignments" element={<ProtectedRoute requiredPermissions={['manage_assignments']}><AssignmentList /></ProtectedRoute>} />
-                  <Route path="/assignments/new" element={<ProtectedRoute requiredPermissions={['manage_assignments']}><AssignmentForm /></ProtectedRoute>} />
-                  <Route path="/submissions" element={<ProtectedRoute requiredPermissions={['evaluate_submissions', 'view_reports']}><SubmissionList /></ProtectedRoute>} />
-                  <Route path="/evaluate/:submissionId" element={<ProtectedRoute requiredPermissions={['evaluate_submissions', 'view_reports']}><EvaluationForm /></ProtectedRoute>} />
-                  <Route path="/users" element={<ProtectedRoute requiredPermissions={['manage_users']}><UserManagement /></ProtectedRoute>} />
-                  <Route path="/roles" element={<ProtectedRoute requiredPermissions={['manage_users']}><RoleManagement /></ProtectedRoute>} />
-                  <Route path="/departments" element={<ProtectedRoute requiredPermissions={['manage_departments']}><DepartmentManagement /></ProtectedRoute>} />
-                  <Route path="/branding" element={<ProtectedRoute requiredPermissions={['manage_branding']}><BrandingSettings /></ProtectedRoute>} />
-                  <Route path="/audit-logs" element={<ProtectedRoute requiredPermissions={['view_audit_logs']}><AuditLogs /></ProtectedRoute>} />
-                  <Route path="/reports" element={<ProtectedRoute requiredPermissions={['view_reports']}><Reports /></ProtectedRoute>} />
-                  <Route path="/training-registers" element={<TrainingRegisterList />} />
-                  <Route path="/training-registers/new" element={<ProtectedRoute requiredPermissions={['manage_training_registers']}><TrainingRegisterDetail /></ProtectedRoute>} />
-                  <Route path="/training-registers/:id" element={<TrainingRegisterDetail />} />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </MainLayout>
-            </ProtectedRoute>
-          } />
-        </Routes>
+        <Suspense fallback={<RouteLoader />}>
+          <Routes>
+            {/* Public Assessment Link - Now Protected to ensure identity */}
+            <Route path="/portal/:assignmentId" element={
+              <ProtectedRoute>
+                <AssessmentPortal />
+              </ProtectedRoute>
+            } />
+            
+            {/* Protected Routes */}
+            <Route path="/*" element={
+              <ProtectedRoute>
+                <MainLayout>
+                  <Suspense fallback={<RouteLoader />}>
+                    <Routes>
+                      <Route path="/" element={<ProtectedRoute requiredPermissions={['view_dashboard']} fallbackPath="/my-assessments"><Dashboard /></ProtectedRoute>} />
+                      <Route path="/my-assessments" element={<MyAssessments />} />
+                      <Route path="/templates" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateList /></ProtectedRoute>} />
+                      <Route path="/templates/new" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
+                      <Route path="/templates/edit/:id" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
+                      <Route path="/assignments" element={<ProtectedRoute requiredPermissions={['manage_assignments']}><AssignmentList /></ProtectedRoute>} />
+                      <Route path="/assignments/new" element={<ProtectedRoute requiredPermissions={['manage_assignments']}><AssignmentForm /></ProtectedRoute>} />
+                      <Route path="/submissions" element={<ProtectedRoute requiredPermissions={['evaluate_submissions', 'view_reports']}><SubmissionList /></ProtectedRoute>} />
+                      <Route path="/evaluate/:submissionId" element={<ProtectedRoute requiredPermissions={['evaluate_submissions', 'view_reports']}><EvaluationForm /></ProtectedRoute>} />
+                      <Route path="/users" element={<ProtectedRoute requiredPermissions={['manage_users']}><UserManagement /></ProtectedRoute>} />
+                      <Route path="/roles" element={<ProtectedRoute requiredPermissions={['manage_users']}><RoleManagement /></ProtectedRoute>} />
+                      <Route path="/departments" element={<ProtectedRoute requiredPermissions={['manage_departments']}><DepartmentManagement /></ProtectedRoute>} />
+                      <Route path="/branding" element={<ProtectedRoute requiredPermissions={['manage_branding']}><BrandingSettings /></ProtectedRoute>} />
+                      <Route path="/audit-logs" element={<ProtectedRoute requiredPermissions={['view_audit_logs']}><AuditLogs /></ProtectedRoute>} />
+                      <Route path="/reports" element={<ProtectedRoute requiredPermissions={['view_reports']}><Reports /></ProtectedRoute>} />
+                      <Route path="/training-registers" element={<TrainingRegisterList />} />
+                      <Route path="/training-registers/new" element={<ProtectedRoute requiredPermissions={['manage_training_registers']}><TrainingRegisterDetail /></ProtectedRoute>} />
+                      <Route path="/training-registers/:id" element={<TrainingRegisterDetail />} />
+                      <Route path="*" element={<Navigate to="/" replace />} />
+                    </Routes>
+                  </Suspense>
+                </MainLayout>
+              </ProtectedRoute>
+            } />
+          </Routes>
+        </Suspense>
       </Router>
     </>
   );

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import { Search, History, User, Shield, Clock, Download, Calendar, X, FileText, Loader2, FileCheck2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { firestoreService } from '../services/firestoreService';
@@ -30,11 +30,6 @@ import {
   sanitizeAuditDetails,
   sanitizeAuditDisplayText
 } from '../utils/auditLifecycle';
-import {
-  generateAuditLogsListPdf,
-  generateFinalAuditReportPdf,
-  generateSingleActivityAuditReportPdf
-} from '../utils/finalAuditReportPdf';
 
 export default function AuditLogs() {
   const { user: currentUser, branding } = useAuth();
@@ -188,6 +183,9 @@ export default function AuditLogs() {
   const handleDownloadRowAuditPdf = async (log: EnrichedAuditLog, lifecycleOverride?: LifecycleReportSummary | null) => {
     setExportingPdf(true);
     try {
+      const [{ generateFinalAuditReportPdf, generateSingleActivityAuditReportPdf }] = await Promise.all([
+        import('../utils/finalAuditReportPdf')
+      ]);
       const lifecycle = lifecycleOverride !== undefined ? lifecycleOverride : resolveLifecycleForLog(log);
       if (lifecycle) {
         await generateFinalAuditReportPdf(lifecycle, branding);
@@ -203,19 +201,20 @@ export default function AuditLogs() {
     }
   };
 
-  const filteredLogs = logs.filter(log => {
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const filteredLogs = useMemo(() => logs.filter(log => {
     const resolvedType = log.resolvedEntityType;
     const matchesEntity = entityFilter === 'all' || resolvedType === entityFilter;
     if (!matchesEntity) return false;
 
-    if (searchQuery.trim()) {
+    if (deferredSearchQuery.trim()) {
       const involvedText = log.involvedParties
         .map(p => `${p.roleInActivity} ${p.name} ${p.email || ''} ${p.employeeId || ''}`)
         .join(' ');
       const safeDetails = sanitizeAuditDetails(log.details);
       const safeChanges = sanitizeAuditChanges(log.changes) || [];
       const searchStr = `${log.stage} ${log.when} ${sanitizeAuditDisplayText(log.why)} ${sanitizeAuditDisplayText(log.action)} ${log.module} ${resolvedType} ${log.entityId || ''} ${log.entityTitle || ''} ${log.actor.name} ${log.actor.email} ${log.actor.employeeId || ''} ${log.actor.role || ''} ${involvedText} ${log.notifiedOnFinish.join(' ')} ${sanitizeAuditDisplayText(log.nextAfterFinish)} ${JSON.stringify(safeDetails)} ${JSON.stringify(safeChanges)}`.toLowerCase();
-      if (!searchStr.includes(searchQuery.trim().toLowerCase())) {
+      if (!searchStr.includes(deferredSearchQuery.trim().toLowerCase())) {
         return false;
       }
     }
@@ -230,7 +229,7 @@ export default function AuditLogs() {
     }
     
     return true;
-  });
+  }), [logs, entityFilter, deferredSearchQuery, dateFilter.start, dateFilter.end]);
 
   const handleSearch = () => {
     toast.success(`Showing ${filteredLogs.length} matching audit log${filteredLogs.length === 1 ? '' : 's'}`);
@@ -249,6 +248,7 @@ export default function AuditLogs() {
     }
     setExportingPdf(true);
     try {
+      const { generateAuditLogsListPdf } = await import('../utils/finalAuditReportPdf');
       await generateAuditLogsListPdf(
         filteredLogs,
         'System Audit Logs — Final Audit Report',

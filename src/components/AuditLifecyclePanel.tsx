@@ -19,8 +19,8 @@ import { useAuth } from '../contexts/AuthContext';
 import {
   cn,
   formatAuditTimestamp,
+  formatDate,
   formatDateTime,
-  formatIsoDateOnly,
   normalizeSyMetricText
 } from '../lib/utils';
 import {
@@ -33,7 +33,6 @@ import {
   LifecycleTimelineEvent,
   sanitizeAuditDisplayText
 } from '../utils/auditLifecycle';
-import { generateFinalAuditReportPdf, generateSingleActivityAuditReportPdf } from '../utils/finalAuditReportPdf';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
 
 interface AuditLifecyclePanelProps {
@@ -143,6 +142,7 @@ export const SingleActivityDetailCard: React.FC<{ log: EnrichedAuditLog }> = ({ 
   const handleDownloadActivityPdf = async () => {
     setExportingSinglePdf(true);
     try {
+      const { generateSingleActivityAuditReportPdf } = await import('../utils/finalAuditReportPdf');
       await generateSingleActivityAuditReportPdf(log, branding);
       toast.success('Final Audit Report PDF downloaded');
     } catch (err) {
@@ -331,14 +331,15 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
   ]
     .filter(Boolean)
     .join(' ');
-  const createdDateStr = formatIsoDateOnly(
+  const createdDateStr = formatDate(
     summary.initiatedBy.timestamp || summary.events[0]?.timestamp
   );
-  const generatedDateStr = formatIsoDateOnly(new Date());
+  const generatedDateStr = formatDate(new Date());
 
   const handleDownloadPdf = async () => {
     setExportingPdf(true);
     try {
+      const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
       await generateFinalAuditReportPdf(summary, branding);
       toast.success('Final Audit Report PDF downloaded');
     } catch (err) {

@@ -10,22 +10,17 @@ import {
   CheckCircle2, 
   Clock, 
   AlertCircle, 
-  ShieldCheck, 
   UserCheck, 
   PenTool, 
-  Calendar,
-  Sparkles,
-  Mail,
-  FileText,
-  Search,
-  ChevronDown,
-  X,
-  History,
-  FileCheck2,
-  ExternalLink,
-  Upload,
-  ShieldAlert,
-  Loader2
+  FileText, 
+  Search, 
+  ChevronDown, 
+  X, 
+  History, 
+  FileCheck2, 
+  ExternalLink, 
+  ShieldAlert, 
+  Loader2 
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../contexts/AuthContext';
@@ -41,13 +36,23 @@ import {
   AuditLog,
   AuditChange
 } from '../types';
-import { formatDate, formatDateTime, formatQuestionnaireVersion, cn } from '../lib/utils';
+import {
+  MONTH_NAMES_SHORT,
+  buildDDMMMYYYY,
+  formatDate,
+  formatQuestionnaireVersion,
+  getDateDropdownParts,
+  getDaysInMonth,
+  isEndTimeAfterStart,
+  normalizeTimeTo24h,
+  splitTime24h,
+  cn
+} from '../lib/utils';
 import { trainingRegisterService, DEFAULT_TEMPLATE_CONFIG } from '../services/trainingRegisterService';
 import { SignaturePadModal } from '../components/SignaturePadModal';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
 import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
 import { buildTrainingRegisterLifecycle } from '../utils/auditLifecycle';
-import { generateFinalAuditReportPdf } from '../utils/finalAuditReportPdf';
 
 const isSafeHttpUrl = (url?: string): boolean => {
   if (!url) return false;
@@ -131,15 +136,13 @@ export default function TrainingRegisterDetail() {
     currentUser?.role === 'quality_management'
   );
 
-  // Role restriction for delete - strictly restricted to Admin and Quality Team members
+  // Role restriction for delete - strictly restricted to Super Admin and HR Admin (QA Team excluded)
   const canDeleteRegister = Boolean(
     isAdmin ||
     isHR ||
-    isQM ||
-    currentUser?.roles?.some((r) => ['super_admin', 'hr_admin', 'quality_management'].includes(r as any)) ||
+    currentUser?.roles?.some((r) => r === 'super_admin' || r === 'hr_admin') ||
     currentUser?.role === 'super_admin' ||
-    currentUser?.role === 'hr_admin' ||
-    currentUser?.role === 'quality_management'
+    currentUser?.role === 'hr_admin'
   );
 
   const [accessDenied, setAccessDenied] = useState(false);
@@ -184,8 +187,8 @@ export default function TrainingRegisterDetail() {
     trainingTitle: '',
     date: formatDate(new Date()), // strict DD-MMM-YYYY
     modeOfTraining: 'Classroom Training',
-    startTime: '04:30 PM',
-    endTime: '05:00 PM',
+    startTime: '16:30',
+    endTime: '17:00',
     trainerName: currentUser?.displayName || '',
     trainerId: currentUser?.uid || '',
     trainerEmail: currentUser?.email || '',
@@ -201,7 +204,7 @@ export default function TrainingRegisterDetail() {
     documentFileName: '',
     documentFileData: '',
     documentContent: '',
-    requireDocumentReview: true,
+    requireDocumentReview: false,
     attendees: [],
     workflowStatus: 'draft',
     currentSignerIndex: 0,
@@ -254,10 +257,14 @@ export default function TrainingRegisterDetail() {
         if (!isNew && id) {
           const doc = await firestoreService.getDocument<TrainingRegister>('training_registers', id);
           if (doc) {
+            const normalizedDate = formatDate(doc.date);
             const normalizedDoc: TrainingRegister = {
               ...doc,
               id: doc.id || id,
-              requireDocumentReview: doc.requireDocumentReview !== undefined ? doc.requireDocumentReview : true
+              date: normalizedDate !== 'N/A' ? normalizedDate : doc.date,
+              startTime: normalizeTimeTo24h(doc.startTime) || '16:30',
+              endTime: normalizeTimeTo24h(doc.endTime) || '17:00',
+              requireDocumentReview: false
             };
             const isDocTrainer = matchesTrainerUser(normalizedDoc, currentUser);
             const isDocAttendee = (normalizedDoc.attendees || []).some((a) =>
@@ -352,7 +359,7 @@ export default function TrainingRegisterDetail() {
             templateEffectiveDate: loadedConfig.effectiveDate,
             confidentialText: loadedConfig.confidentialText,
             modeOfTraining: loadedConfig.availableModes[0] || 'Classroom Training',
-            requireDocumentReview: true,
+            requireDocumentReview: false,
             attendees: initialAttendees
           }));
         }
@@ -486,6 +493,14 @@ export default function TrainingRegisterDetail() {
       return;
     }
 
+    const normalizedStart = normalizeTimeTo24h(formData.startTime);
+    const normalizedEnd = normalizeTimeTo24h(formData.endTime);
+    if (!normalizedStart || !normalizedEnd || !isEndTimeAfterStart(normalizedStart, normalizedEnd)) {
+      toast.error('End Time must be later than Start Time.');
+      return;
+    }
+    const formattedRegisterDate = formatDate(formData.date) !== 'N/A' ? formatDate(formData.date) : formData.date;
+
     // Auto-link trainer email and ID from registered users if available
     let trainerIdToSave = formData.trainerId;
     let trainerEmailToSave = formData.trainerEmail;
@@ -550,6 +565,9 @@ export default function TrainingRegisterDetail() {
 
       const payload: Partial<TrainingRegister> = {
         ...formData,
+        date: formattedRegisterDate,
+        startTime: normalizedStart,
+        endTime: normalizedEnd,
         trainerId: trainerIdToSave,
         trainerEmail: trainerEmailToSave,
         attendees: preparedAttendees,
@@ -610,7 +628,7 @@ export default function TrainingRegisterDetail() {
               ? `${firstAtt.traineeName}${firstAtt.email ? ` (${firstAtt.email})` : ''}`
               : `${currentUser?.displayName || 'Initiator'}`,
             nextStepAction: shouldLaunchWorkflow && firstAtt
-              ? `Review SOP document and provide digital signature (${firstAtt.traineeName})`
+              ? `Review training register and provide digital signature (${firstAtt.traineeName})`
               : 'Review trainees and launch signing workflow'
           },
           currentUser?.uid,
@@ -680,7 +698,7 @@ export default function TrainingRegisterDetail() {
                 ? 'Completed (QA & IT Notified)'
                 : `${formData.createdByName || currentUser?.displayName || 'Initiator'}`,
             nextStepAction: shouldLaunchWorkflow
-              ? 'Sequential SOP document review & digital signature workflow started'
+              ? 'Sequential digital signature workflow started'
               : 'Training register record updated'
           },
           currentUser?.uid,
@@ -729,14 +747,17 @@ export default function TrainingRegisterDetail() {
   const handleDeleteRegister = async () => {
     if (!formData.id || isDeleting || deletingRef.current) return;
     if (!canDeleteRegister) {
-      toast.error('Access Denied: Deleting training registers is restricted to Admin and Quality Team members.');
+      toast.error('Access Denied: Only Super Admin and HR Admin can delete training registers.');
       return;
     }
     deletingRef.current = true;
     setIsDeleting(true);
     const toastId = toast.loading(`Deleting register "${formData.trainingTitle || 'Training Register'}"...`);
     try {
-      await firestoreService.deleteDocument('training_registers', formData.id);
+      await trainingRegisterService.deleteTrainingRegister(formData.id, {
+        uid: currentUser?.uid,
+        email: currentUser?.email
+      });
       await firestoreService.logActivity(
         'Delete Training Register',
         'Training Registers',
@@ -753,9 +774,9 @@ export default function TrainingRegisterDetail() {
       toast.success('Training Register deleted successfully', { id: toastId });
       setShowDeleteModal(false);
       navigate('/training-registers');
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to delete training register:', err);
-      toast.error('Failed to delete training register', { id: toastId });
+      toast.error(err?.message || 'Failed to delete training register', { id: toastId });
     } finally {
       deletingRef.current = false;
       setIsDeleting(false);
@@ -802,7 +823,7 @@ export default function TrainingRegisterDetail() {
     return true;
   };
 
-  // Open Signature Modal with strict authorization check, register-open check & mandatory doc review gate
+  // Open Signature Modal with strict authorization check and register-open check
   const openSignatureModal = async (
     type: 'trainer' | 'trainee',
     attendeeIndex?: number,
@@ -810,7 +831,6 @@ export default function TrainingRegisterDetail() {
   ) => {
     const isOpened = await ensureRegisterOpenedBeforeSign();
     if (!isOpened) return;
-    const requiresDocReview = formData.requireDocumentReview !== false;
 
     if (type === 'trainee') {
       const idx = attendeeIndex ?? formData.currentSignerIndex;
@@ -824,23 +844,11 @@ export default function TrainingRegisterDetail() {
         toast.error(`Permission Denied: Only ${attendee.traineeName || 'the assigned attendee'} can provide their own signature.`);
         return;
       }
-
-      if (requiresDocReview && !attendee.documentReviewed) {
-        setDocReviewModalOpen(true);
-        toast.info('Please review and confirm the Training Document / SOP before signing the Training Register.');
-        return;
-      }
     }
 
     if (type === 'trainer') {
       if (!matchesTrainerUser(formData, currentUser)) {
         toast.error(`Permission Denied: Only the designated trainer (${formData.trainerName}) can sign as Trainer.`);
-        return;
-      }
-
-      if (requiresDocReview && !formData.trainerDocumentReviewed) {
-        setDocReviewModalOpen(true);
-        toast.info('Please review and confirm the Training Document / SOP before providing Trainer sign-off.');
         return;
       }
     }
@@ -982,18 +990,12 @@ export default function TrainingRegisterDetail() {
     if (!isOpened) {
       throw new Error('Register open check failed');
     }
-    const requiresDocReview = formData.requireDocumentReview !== false;
     const nowIso = new Date().toISOString();
 
     if (activeSignerTarget.type === 'trainer') {
       if (!matchesTrainerUser(formData, currentUser)) {
         toast.error('Unauthorized: Only the designated trainer can sign this sign-off.');
         throw new Error('Unauthorized trainer sign-off');
-      }
-
-      if (requiresDocReview && !formData.trainerDocumentReviewed) {
-        toast.error('Mandatory Document Review Required: Please review and confirm the training document before signing.');
-        throw new Error('Document review required before trainer sign-off');
       }
 
       const updatedRegister: TrainingRegister = {
@@ -1115,11 +1117,6 @@ export default function TrainingRegisterDetail() {
       throw new Error('Unauthorized attendee sign-off');
     }
 
-    if (requiresDocReview && !attendee.documentReviewed) {
-      toast.error('Mandatory Document Review Required: Please review and confirm the training document before signing.');
-      throw new Error('Document review required before attendee sign-off');
-    }
-
     const updatedAttendees = [...formData.attendees];
     updatedAttendees[idx] = {
       ...updatedAttendees[idx],
@@ -1232,8 +1229,8 @@ export default function TrainingRegisterDetail() {
           ? `${nextAttendeeForAudit.traineeName}${nextAttendeeForAudit.email ? ` (${nextAttendeeForAudit.email})` : ''}`
           : `Designated Trainer: ${updatedRegister.trainerName}${updatedRegister.trainerEmail ? ` (${updatedRegister.trainerEmail})` : ''}`,
         nextStepAction: nextAttendeeForAudit
-          ? `Review SOP document and sign (${nextAttendeeForAudit.traineeName})`
-          : 'All trainees signed — Trainer to review document and provide final closing sign-off'
+          ? `Review training register and sign (${nextAttendeeForAudit.traineeName})`
+          : 'All trainees signed — Trainer to review training register and provide final closing sign-off'
       },
       currentUser?.uid,
       currentUser?.email,
@@ -1245,7 +1242,7 @@ export default function TrainingRegisterDetail() {
           { field: `${attendee.traineeName} Signature`, from: 'pending', to: 'signed' },
           ...(nextStatus !== formData.workflowStatus ? [{ field: 'Workflow Status', from: formData.workflowStatus, to: nextStatus }] : [])
         ],
-        why: 'Attendee opened the Training Register, reviewed the material, and captured their sequential attendance signature',
+        why: 'Attendee opened and reviewed the Training Register, then captured their sequential attendance signature',
         idempotencyKey: `tr_trainee_sign:${updatedRegister.id}:${attendee.id || attendee.slNo}:${attendee.userId || attendee.email || currentUser?.uid || ''}`
       }
     );
@@ -1326,6 +1323,7 @@ export default function TrainingRegisterDetail() {
         logs: registerAuditLogs,
         templateConfig
       });
+      const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
       await generateFinalAuditReportPdf(summary, branding);
       toast.success('Final Audit Report PDF downloaded');
     } catch (err) {
@@ -1409,11 +1407,7 @@ export default function TrainingRegisterDetail() {
     setAutoPrompted(true);
     if (signParam === 'trainee' || signParam === '1' || signParam === 'true') {
       if (isCurrentSigner && currentAttendee) {
-        setRegisterOpenedBanner(
-          currentAttendee.documentReviewed
-            ? 'Training Register opened. Your document review is confirmed — please review the register details and click Sign when ready.'
-            : 'Training Register opened. Please read the register details and confirm the Training Document review before signing.'
-        );
+        setRegisterOpenedBanner('Please open and review the training register before signing.');
       } else if (formData.workflowStatus === 'in_progress' && !isCurrentSigner) {
         toast.info(
           `Currently awaiting Attendee #${formData.currentSignerIndex + 1}: ${
@@ -1423,16 +1417,12 @@ export default function TrainingRegisterDetail() {
       }
     } else if (signParam === 'trainer') {
       if (isTrainerSigner) {
-        setRegisterOpenedBanner(
-          formData.trainerDocumentReviewed
-            ? 'Training Register opened. Review attendee sign-offs below and click Sign as Trainer when ready.'
-            : 'Training Register opened. Please review attendee records and confirm the Training Document review before Trainer sign-off.'
-        );
+        setRegisterOpenedBanner('Please open and review the training register before signing.');
       } else if (formData.workflowStatus !== 'awaiting_trainer') {
         toast.info('Training register is not yet ready for trainer sign-off (attendees are still signing).');
       }
     }
-  }, [loading, formData.id, formData.workflowStatus, formData.currentSignerIndex, isCurrentSigner, isTrainerSigner, searchParams, autoPrompted, currentAttendee, formData.trainerDocumentReviewed]);
+  }, [loading, formData.id, formData.workflowStatus, formData.currentSignerIndex, isCurrentSigner, isTrainerSigner, searchParams, autoPrompted, currentAttendee]);
 
   if (loading) {
     return (
@@ -1539,53 +1529,7 @@ export default function TrainingRegisterDetail() {
             </button>
           )}
 
-          {/* PDF Download options - Final Audit Report PDF, Register PDF, Document with Final Audit Report */}
-          {!isNew && formData.id && (
-            <button
-              type="button"
-              disabled={exportingAuditPdf}
-              onClick={handleDownloadAuditPdf}
-              className="flex items-center gap-1.5 h-9 px-3.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap shrink-0"
-              title="Download Final Audit Report PDF"
-            >
-              {exportingAuditPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <History className="w-3.5 h-3.5" />}
-              <span>Final Audit Report PDF</span>
-            </button>
-          )}
-
-          {canDownloadRegister && (
-            <>
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={handleDownloadPDF}
-                className={cn(
-                  'flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-semibold transition-colors shadow-2xs whitespace-nowrap shrink-0 disabled:opacity-60',
-                  formData.workflowStatus === 'completed'
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    : 'border border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                )}
-                title={formData.workflowStatus === 'completed' ? 'Official Completed PDF Ready' : 'Download Current State'}
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>{downloading ? 'Generating PDF...' : 'Download Register PDF'}</span>
-              </button>
-              {!isNew && formData.id && (
-                <button
-                  type="button"
-                  disabled={downloadingCombined}
-                  onClick={handleDownloadDocumentWithAuditPDF}
-                  className="flex items-center gap-1.5 h-9 px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap shrink-0"
-                  title="Download Training Register PDF merged with Final Audit Report"
-                >
-                  {downloadingCombined ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
-                  <span>Download Document with Final Audit Report</span>
-                </button>
-              )}
-            </>
-          )}
-
-          {/* Delete Register button - strictly restricted to Admin and Quality Team */}
+          {/* Delete Register button - strictly restricted to Super Admin and HR Admin */}
           {!isNew && canDeleteRegister && (
             <button
               type="button"
@@ -1734,185 +1678,6 @@ export default function TrainingRegisterDetail() {
           )}
         </div>
       )}
-
-      {/* MANDATORY TRAINING DOCUMENT / SOP REVIEW PROVISION */}
-      <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-lg bg-primary/10 text-primary border border-primary/20 shrink-0">
-              <FileCheck2 className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-base font-semibold text-slate-900">Training Document / SOP Review Provision</h2>
-                {formData.requireDocumentReview !== false ? (
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                    Mandatory Before Signing
-                  </span>
-                ) : (
-                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                    Optional
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Trainees and the Trainer must review and confirm the reference SOP / training material before capturing a digital signature.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {(isCurrentSigner || isTrainerSigner || isTrainerSelf || currentUserAttendeeRow) && (
-              <span className={cn(
-                "px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5",
-                currentUserHasReviewedDoc
-                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                  : "bg-amber-50 text-amber-700 border-amber-200"
-              )}>
-                {currentUserHasReviewedDoc ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
-                {currentUserHasReviewedDoc ? 'Reviewed by You' : 'Your Review Pending'}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setDocReviewModalOpen(true)}
-              className="h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-semibold hover:bg-primary/90 transition-colors flex items-center gap-1.5 shadow-2xs"
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span>{currentUserHasReviewedDoc ? 'View SOP / Material' : 'Open & Review Document'}</span>
-            </button>
-          </div>
-        </div>
-
-        {formData.workflowStatus === 'draft' && canEditRegister ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 pt-3 border-t border-slate-100 text-xs">
-            <div className="space-y-1.5">
-              <label htmlFor="tr-doc-title" className="font-medium text-slate-700 block">Document / SOP Title</label>
-              <input
-                id="tr-doc-title"
-                type="text"
-                value={formData.documentTitle || ''}
-                onChange={(e) => setFormData({ ...formData, documentTitle: e.target.value })}
-                placeholder="e.g. Data Integrity & GxP Compliance SOP"
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label htmlFor="tr-doc-code" className="font-medium text-slate-700 block">Document Code</label>
-              <input
-                id="tr-doc-code"
-                type="text"
-                value={formData.documentCode || ''}
-                onChange={(e) => setFormData({ ...formData, documentCode: e.target.value })}
-                placeholder="e.g. SOP-QA-014"
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 font-mono transition-all"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label htmlFor="tr-doc-version" className="font-medium text-slate-700 block">Document Version</label>
-              <input
-                id="tr-doc-version"
-                type="text"
-                value={formData.documentVersion || ''}
-                onChange={(e) => setFormData({ ...formData, documentVersion: e.target.value })}
-                placeholder="e.g. V2.0"
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 font-mono transition-all"
-              />
-            </div>
-
-            <div className="space-y-1.5 md:col-span-2">
-              <label htmlFor="tr-doc-url" className="font-medium text-slate-700 block">Reference Document URL (HTTPS)</label>
-              <input
-                id="tr-doc-url"
-                type="url"
-                value={formData.documentUrl || ''}
-                onChange={(e) => setFormData({ ...formData, documentUrl: e.target.value })}
-                placeholder="https://docs.company.com/sop-qa-014.pdf"
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 font-mono transition-all"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <span className="font-medium text-slate-700 block">Attach Document File (PDF/Image ≤ 700KB)</span>
-              <label className="flex items-center justify-center gap-2 h-10 px-3 bg-slate-50 hover:bg-slate-100 border border-dashed border-slate-300 rounded-lg cursor-pointer transition-colors text-slate-700">
-                <Upload className="w-3.5 h-3.5 text-primary shrink-0" />
-                <span className="truncate font-medium text-xs">
-                  {formData.documentFileName || 'Upload PDF / Image'}
-                </span>
-                <input
-                  type="file"
-                  accept="application/pdf,image/*"
-                  onChange={handleDocumentFileUpload}
-                  className="hidden"
-                />
-              </label>
-            </div>
-
-            <div className="space-y-1.5 md:col-span-3">
-              <label htmlFor="tr-doc-summary" className="font-medium text-slate-700 block">SOP Instructions / Training Material Summary</label>
-              <textarea
-                id="tr-doc-summary"
-                rows={2}
-                value={formData.documentContent || ''}
-                onChange={(e) => setFormData({ ...formData, documentContent: e.target.value })}
-                placeholder="Summarize key SOP clauses, compliance guidelines, or instructions trainees must read before signing..."
-                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
-              />
-            </div>
-
-            <div className="md:col-span-3 flex items-center justify-between pt-1">
-              <label className="flex items-center gap-2 cursor-pointer font-medium text-xs text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={formData.requireDocumentReview !== false}
-                  onChange={(e) => setFormData({ ...formData, requireDocumentReview: e.target.checked })}
-                  className="rounded border-slate-300 text-primary focus:ring-primary"
-                />
-                <span>Enforce mandatory document review confirmation before Trainee &amp; Trainer signatures</span>
-              </label>
-              {formData.documentFileName && (
-                <button
-                  type="button"
-                  onClick={() => setFormData({ ...formData, documentFileName: '', documentFileData: '' })}
-                  className="text-rose-600 hover:underline text-xs font-medium"
-                >
-                  Remove Attached File
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-slate-100 text-xs">
-            <div>
-              <span className="text-[11px] uppercase font-semibold tracking-wider text-slate-500 block">Document Title</span>
-              <span className="font-semibold text-slate-900 mt-0.5 block">{formData.documentTitle || formData.trainingTitle || 'Training SOP Material'}</span>
-            </div>
-            <div>
-              <span className="text-[11px] uppercase font-semibold tracking-wider text-slate-500 block">Document Code / Version</span>
-              <span className="font-mono font-semibold text-slate-900 mt-0.5 block">
-                {formData.documentCode || formData.templateDocCode || '—'} {formData.documentVersion ? `(${formData.documentVersion})` : ''}
-              </span>
-            </div>
-            <div>
-              <span className="text-[11px] uppercase font-semibold tracking-wider text-slate-500 block">Attachment / Link</span>
-              {formData.documentFileName ? (
-                <span className="font-medium text-primary mt-0.5 block">{formData.documentFileName}</span>
-              ) : isSafeHttpUrl(formData.documentUrl) ? (
-                <a
-                  href={formData.documentUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary hover:underline inline-flex items-center gap-1 font-medium mt-0.5"
-                >
-                  Open Link <ExternalLink className="w-3 h-3" />
-                </a>
-              ) : (
-                <span className="text-slate-500 mt-0.5 block">Inline SOP Summary</span>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
 
       {/* THE PAPER SHEET CONTAINER (EXACT MATCH OF IMAGE REFERENCE) */}
       <div className="bg-white border border-slate-300 rounded-xl shadow-md p-8 sm:p-10 space-y-8 print:p-0 print:border-none">
@@ -2085,17 +1850,83 @@ export default function TrainingRegisterDetail() {
           <div className="grid grid-cols-1 md:grid-cols-4 border-b-2 border-slate-800">
             {/* Date */}
             <div className="p-3 font-semibold text-slate-900 bg-slate-50 md:border-r-2 border-slate-800 flex items-center">
-              Date (DD-MMM-YYYY)
+              Date
             </div>
             <div className="p-2 md:border-r-2 border-slate-800 flex items-center">
-              <input
-                type="text"
-                disabled={formData.workflowStatus !== 'draft'}
-                value={formData.date}
-                onChange={(e) => setFormData({ ...formData, date: e.target.value })}
-                placeholder="29-Jul-2026"
-                className="w-full h-9 px-3 bg-transparent border-none outline-none font-mono font-medium text-slate-900 focus:bg-slate-50 rounded-md tabular-nums"
-              />
+              {formData.workflowStatus === 'draft' ? (() => {
+                const { day, monthIndex, year } = getDateDropdownParts(formData.date);
+                const maxDays = getDaysInMonth(monthIndex, year);
+                const dayOptions = Array.from({ length: maxDays }, (_, idx) => String(idx + 1).padStart(2, '0'));
+                const currentYear = new Date().getFullYear();
+                const minYear = Math.min(2024, year - 1, currentYear - 1);
+                const maxYear = Math.max(2032, year + 2, currentYear + 5);
+                const yearOptions = Array.from({ length: maxYear - minYear + 1 }, (_, idx) => minYear + idx);
+
+                return (
+                  <div className="w-full space-y-1">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <select
+                        aria-label="Training Day"
+                        value={day}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            date: buildDDMMMYYYY(e.target.value, monthIndex, year)
+                          })
+                        }
+                        className="h-9 px-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums cursor-pointer"
+                      >
+                        {dayOptions.map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Training Month"
+                        value={monthIndex}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            date: buildDDMMMYYYY(day, Number(e.target.value), year)
+                          })
+                        }
+                        className="h-9 px-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 cursor-pointer"
+                      >
+                        {MONTH_NAMES_SHORT.map((m, idx) => (
+                          <option key={m} value={idx}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Training Year"
+                        value={year}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            date: buildDDMMMYYYY(day, monthIndex, Number(e.target.value))
+                          })
+                        }
+                        className="h-9 px-2 bg-white border border-slate-200 rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums cursor-pointer"
+                      >
+                        {yearOptions.map((y) => (
+                          <option key={y} value={y}>
+                            {y}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-500 px-0.5 tabular-nums">
+                      {formatDate(formData.date)}
+                    </p>
+                  </div>
+                );
+              })() : (
+                <span className="px-3 py-1.5 font-mono font-medium text-slate-900 tabular-nums">
+                  {formatDate(formData.date)}
+                </span>
+              )}
             </div>
 
             {/* Mode of Training */}
@@ -2158,36 +1989,143 @@ export default function TrainingRegisterDetail() {
             </div>
           </div>
 
-          {/* Row 3: Start Time & End Time */}
-          <div className="grid grid-cols-1 md:grid-cols-4 border-b-2 border-slate-800">
-            <div className="p-3 font-semibold text-slate-900 bg-slate-50 md:border-r-2 border-slate-800 flex items-center">
-              Start Time
-            </div>
-            <div className="p-2 md:border-r-2 border-slate-800 flex items-center">
-              <input
-                type="text"
-                disabled={formData.workflowStatus !== 'draft'}
-                value={formData.startTime}
-                onChange={(e) => setFormData({ ...formData, startTime: e.target.value })}
-                placeholder="04:30 PM"
-                className="w-full h-9 px-3 bg-transparent border-none outline-none font-medium text-slate-900 focus:bg-slate-50 rounded-md tabular-nums"
-              />
-            </div>
+          {/* Row 3: Start Time & End Time (24-Hour Selectable Dropdowns, no AM/PM) */}
+          {(() => {
+            const hourOptions = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'));
+            const baseMinuteOptions = ['00', '05', '10', '15', '20', '25', '30', '35', '40', '45', '50', '55'];
+            const startParts = splitTime24h(formData.startTime, '16:30');
+            const endParts = splitTime24h(formData.endTime, '17:00');
+            const startMinuteOptions = baseMinuteOptions.includes(startParts.minute)
+              ? baseMinuteOptions
+              : [...baseMinuteOptions, startParts.minute].sort();
+            const endMinuteOptions = baseMinuteOptions.includes(endParts.minute)
+              ? baseMinuteOptions
+              : [...baseMinuteOptions, endParts.minute].sort();
+            const hasInvalidTimeRange = !isEndTimeAfterStart(
+              `${startParts.hour}:${startParts.minute}`,
+              `${endParts.hour}:${endParts.minute}`
+            );
 
-            <div className="p-3 font-semibold text-slate-900 bg-slate-50 md:border-r-2 border-slate-800 flex items-center">
-              End Time
-            </div>
-            <div className="p-2 flex items-center">
-              <input
-                type="text"
-                disabled={formData.workflowStatus !== 'draft'}
-                value={formData.endTime}
-                onChange={(e) => setFormData({ ...formData, endTime: e.target.value })}
-                placeholder="05:00 PM"
-                className="w-full h-9 px-3 bg-transparent border-none outline-none font-medium text-slate-900 focus:bg-slate-50 rounded-md tabular-nums"
-              />
-            </div>
-          </div>
+            return (
+              <div className="border-b-2 border-slate-800">
+                <div className="grid grid-cols-1 md:grid-cols-4">
+                  <div className="p-3 font-semibold text-slate-900 bg-slate-50 md:border-r-2 border-slate-800 flex items-center">
+                    Start Time
+                  </div>
+                  <div className="p-2 md:border-r-2 border-slate-800 flex items-center">
+                    {formData.workflowStatus === 'draft' ? (
+                      <div className="flex items-center gap-1.5 w-full">
+                        <select
+                          aria-label="Start Time Hour"
+                          value={startParts.hour}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              startTime: `${e.target.value}:${startParts.minute}`
+                            })
+                          }
+                          className="flex-1 h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums cursor-pointer"
+                        >
+                          {hourOptions.map((h) => (
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="font-mono font-bold text-slate-500">:</span>
+                        <select
+                          aria-label="Start Time Minute"
+                          value={startParts.minute}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              startTime: `${startParts.hour}:${e.target.value}`
+                            })
+                          }
+                          className="flex-1 h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums cursor-pointer"
+                        >
+                          {startMinuteOptions.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <span className="px-3 py-1.5 font-mono font-medium text-slate-900 tabular-nums">
+                        {normalizeTimeTo24h(formData.startTime) || formData.startTime}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="p-3 font-semibold text-slate-900 bg-slate-50 md:border-r-2 border-slate-800 flex items-center">
+                    End Time
+                  </div>
+                  <div className="p-2 flex items-center">
+                    {formData.workflowStatus === 'draft' ? (
+                      <div className="flex items-center gap-1.5 w-full">
+                        <select
+                          aria-label="End Time Hour"
+                          value={endParts.hour}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              endTime: `${e.target.value}:${endParts.minute}`
+                            })
+                          }
+                          className={cn(
+                            'flex-1 h-9 px-2.5 bg-white border rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:ring-2 tabular-nums cursor-pointer',
+                            hasInvalidTimeRange
+                              ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-200'
+                              : 'border-slate-200 focus:border-primary focus:ring-primary/20'
+                          )}
+                        >
+                          {hourOptions.map((h) => (
+                            <option key={h} value={h}>
+                              {h}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="font-mono font-bold text-slate-500">:</span>
+                        <select
+                          aria-label="End Time Minute"
+                          value={endParts.minute}
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              endTime: `${endParts.hour}:${e.target.value}`
+                            })
+                          }
+                          className={cn(
+                            'flex-1 h-9 px-2.5 bg-white border rounded-lg text-xs font-mono font-medium text-slate-900 outline-none focus:ring-2 tabular-nums cursor-pointer',
+                            hasInvalidTimeRange
+                              ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-200'
+                              : 'border-slate-200 focus:border-primary focus:ring-primary/20'
+                          )}
+                        >
+                          {endMinuteOptions.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <span className="px-3 py-1.5 font-mono font-medium text-slate-900 tabular-nums">
+                        {normalizeTimeTo24h(formData.endTime) || formData.endTime}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {formData.workflowStatus === 'draft' && hasInvalidTimeRange && (
+                  <div className="px-3 py-1.5 bg-rose-50 border-t border-rose-200 text-xs font-medium text-rose-700 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>End Time must be later than Start Time.</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Row 4: Trainer Name & Signature and Date */}
           <div className="grid grid-cols-1 md:grid-cols-4 border-b-2 border-slate-800">
@@ -2593,16 +2531,9 @@ export default function TrainingRegisterDetail() {
           signerName={activeSignerTarget.signerName}
           roleDescription={activeSignerTarget.roleDescription}
           defaultDate={formData.date}
-          requireDocumentReview={formData.requireDocumentReview !== false}
-          documentTitle={formData.documentTitle || formData.trainingTitle || 'SOP / Training Material'}
-          documentReviewedConfirmed={
-            activeSignerTarget.type === 'trainer'
-              ? Boolean(formData.trainerDocumentReviewed)
-              : Boolean(
-                  activeSignerTarget.attendeeIndex !== undefined &&
-                  formData.attendees[activeSignerTarget.attendeeIndex]?.documentReviewed
-                )
-          }
+          requireDocumentReview={false}
+          documentTitle={formData.documentTitle || formData.trainingTitle || 'Training Register'}
+          documentReviewedConfirmed={true}
           onOpenDocumentReview={() => setDocReviewModalOpen(true)}
         />
       )}

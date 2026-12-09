@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
 import { Link } from 'react-router-dom';
 import { 
   Plus, 
@@ -7,12 +7,7 @@ import {
   Download, 
   Eye, 
   Trash2, 
-  Calendar, 
-  User, 
-  Clock, 
   CheckCircle2, 
-  AlertCircle,
-  FileCheck,
   BookOpen,
   History,
   X,
@@ -24,11 +19,10 @@ import { toast } from 'sonner';
 import { useAuth } from '../contexts/AuthContext';
 import { firestoreService } from '../services/firestoreService';
 import { AuditLog, TrainingRegister, TrainingRegisterTemplateConfig, User as UserType } from '../types';
-import { formatDate, cn } from '../lib/utils';
+import { formatDate, normalizeTimeTo24h, cn } from '../lib/utils';
 import { trainingRegisterService } from '../services/trainingRegisterService';
 import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
 import { buildTrainingRegisterLifecycle, LifecycleReportSummary } from '../utils/auditLifecycle';
-import { generateFinalAuditReportPdf } from '../utils/finalAuditReportPdf';
 
 export default function TrainingRegisterList() {
   const { user: currentUser, branding, isAdmin, isHR, isQM, hasPermission } = useAuth();
@@ -57,7 +51,13 @@ export default function TrainingRegisterList() {
   );
 
   const canDownloadRegister = canManageRegisters;
-  const canDeleteRegister = canManageRegisters;
+  const canDeleteRegister = Boolean(
+    isAdmin ||
+    isHR ||
+    currentUser?.roles?.some((r) => r === 'super_admin' || r === 'hr_admin') ||
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'hr_admin'
+  );
 
   useEffect(() => {
     const unsubscribe = firestoreService.subscribeToCollection<TrainingRegister>(
@@ -83,7 +83,7 @@ export default function TrainingRegisterList() {
 
   const handleDelete = async (reg: TrainingRegister) => {
     if (!canDeleteRegister) {
-      toast.error('Access Denied: Deleting training registers is restricted to Admin and Quality Team members.');
+      toast.error('Access Denied: Only Super Admin and HR Admin can delete training registers.');
       return;
     }
 
@@ -96,7 +96,10 @@ export default function TrainingRegisterList() {
     const toastId = toast.loading(`Deleting register "${reg.trainingTitle || 'Training Register'}"...`);
 
     try {
-      await firestoreService.deleteDocument('training_registers', reg.id);
+      await trainingRegisterService.deleteTrainingRegister(reg.id, {
+        uid: currentUser?.uid,
+        email: currentUser?.email
+      });
       await firestoreService.logActivity(
         'Delete Training Register',
         'Training Registers',
@@ -112,9 +115,9 @@ export default function TrainingRegisterList() {
       );
       toast.success('Training Register deleted successfully', { id: toastId });
       setRegisterToDelete(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to delete register:', err);
-      toast.error('Failed to delete training register', { id: toastId });
+      toast.error(err?.message || 'Failed to delete training register', { id: toastId });
     } finally {
       setIsDeleting(false);
     }
@@ -170,7 +173,10 @@ export default function TrainingRegisterList() {
     if (!register?.id) return;
     setDownloadingAuditId(register.id);
     try {
-      const summary = await fetchRegisterLifecycleSummary(register);
+      const [summary, { generateFinalAuditReportPdf }] = await Promise.all([
+        fetchRegisterLifecycleSummary(register),
+        import('../utils/finalAuditReportPdf')
+      ]);
       await generateFinalAuditReportPdf(summary, branding);
       toast.success('Final Audit Report PDF downloaded');
     } catch (err) {
@@ -214,7 +220,9 @@ export default function TrainingRegisterList() {
     }
   };
 
-  const visibleRegisters = registers.filter((r) => {
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+
+  const visibleRegisters = useMemo(() => registers.filter((r) => {
     if (canManageRegisters) return true;
     if (!currentUser) return false;
     const uEmail = currentUser.email?.toLowerCase().trim();
@@ -235,17 +243,22 @@ export default function TrainingRegisterList() {
         (a.email && uEmail && a.email.toLowerCase().trim() === uEmail)
     );
     return isTrainer || isAttendee;
-  });
+  }), [registers, canManageRegisters, currentUser]);
 
-  const filteredRegisters = visibleRegisters.filter((r) => {
-    const matchesSearch =
-      r.trainingTitle?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.trainerName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.date?.toLowerCase().includes(searchTerm.toLowerCase());
+  const filteredRegisters = useMemo(() => {
+    const term = deferredSearchTerm.toLowerCase();
+    return visibleRegisters.filter((r) => {
+      const matchesSearch =
+        !term ||
+        r.trainingTitle?.toLowerCase().includes(term) ||
+        r.trainerName?.toLowerCase().includes(term) ||
+        formatDate(r.date).toLowerCase().includes(term) ||
+        r.date?.toLowerCase().includes(term);
 
-    const matchesStatus = statusFilter === 'all' || r.workflowStatus === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
+      const matchesStatus = statusFilter === 'all' || r.workflowStatus === statusFilter;
+      return matchesSearch && matchesStatus;
+    });
+  }, [visibleRegisters, deferredSearchTerm, statusFilter]);
 
   return (
     <div className="space-y-6">
@@ -367,9 +380,9 @@ export default function TrainingRegisterList() {
 
                       {/* Date & Time */}
                       <td className="py-3.5 px-4">
-                        <span className="font-mono text-xs font-semibold text-slate-800 block tabular-nums">{reg.date}</span>
+                        <span className="font-mono text-xs font-semibold text-slate-800 block tabular-nums">{formatDate(reg.date)}</span>
                         <span className="text-xs text-slate-500 tabular-nums">
-                          {reg.startTime} - {reg.endTime}
+                          {normalizeTimeTo24h(reg.startTime) || reg.startTime} - {normalizeTimeTo24h(reg.endTime) || reg.endTime}
                         </span>
                       </td>
 
@@ -647,6 +660,7 @@ export default function TrainingRegisterList() {
                 type="button"
                 disabled={Boolean(auditModalRegister && downloadingAuditId === auditModalRegister.id)}
                 onClick={async () => {
+                  const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
                   await generateFinalAuditReportPdf(auditModalSummary, branding);
                   toast.success('Final Audit Report PDF downloaded');
                 }}

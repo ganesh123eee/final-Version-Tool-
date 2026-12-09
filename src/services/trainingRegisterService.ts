@@ -1,12 +1,10 @@
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { TrainingRegister, TrainingRegisterTemplateConfig, TrainingAttendee, User as UserType } from '../types';
-import { formatDate, formatQuestionnaireVersion } from '../lib/utils';
+import { formatDate, formatQuestionnaireVersion, normalizeTimeTo24h } from '../lib/utils';
+import { environmentService } from './environmentService';
 import { firestoreService } from './firestoreService';
 import { notificationService } from './notificationService';
 import { drawPdfBrandingHeader } from '../utils/pdfBranding';
-import { LifecycleReportSummary } from '../utils/auditLifecycle';
-import { appendFinalAuditReportPagesToDoc } from '../utils/finalAuditReportPdf';
+import type { LifecycleReportSummary } from '../utils/auditLifecycle';
 
 export const DEFAULT_TEMPLATE_CONFIG: TrainingRegisterTemplateConfig = {
   id: 'default',
@@ -108,6 +106,26 @@ export const trainingRegisterService = {
     );
   },
 
+  async deleteTrainingRegister(
+    id: string,
+    caller: { uid?: string; email?: string }
+  ): Promise<void> {
+    const res = await fetch(`/api/training-registers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uid: caller.uid || '',
+        email: caller.email || '',
+        envId: environmentService.getEnvironmentId()
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `Failed to delete training register (HTTP ${res.status})`);
+    }
+    firestoreService.invalidateCache('training_registers', id);
+  },
+
   async sendEmail(to: string, subject: string, html: string): Promise<{ sent: boolean; error?: string }> {
     const cleanTo = to?.trim();
     if (!cleanTo) {
@@ -158,19 +176,22 @@ export const trainingRegisterService = {
 
     const targetEmail = (resolved.email || attendee.email)?.trim();
     const targetUid = resolved.uid || attendee.userId || attendee.employeeId;
+    const formattedDate = formatDate(register.date);
+    const startTime24 = normalizeTimeTo24h(register.startTime) || register.startTime;
+    const endTime24 = normalizeTimeTo24h(register.endTime) || register.endTime;
 
     const registerUrl = `${appUrl}/training-registers/${register.id}`;
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff;">
         <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
-          <h2 style="color: #0f172a; margin: 0; font-size: 20px;">Digital Training Register - Signature Required</h2>
+          <h2 style="color: #0f172a; margin: 0; font-size: 20px;">Review Training Register</h2>
           <p style="color: #64748b; font-size: 13px; margin: 4px 0 0;">Document Ref: ${register.templateDocCode} ${register.templateVersion}</p>
         </div>
 
         <p style="font-size: 15px; color: #1e293b;">Dear <strong>${attendee.traineeName}</strong>,</p>
         
         <p style="font-size: 14px; color: #334155; line-height: 1.6;">
-          Your digital attendance signature is required for the following completed training session. Please open the Training Register, review the session details and training document, and then apply your signature:
+          Please open and review the training register before signing.
         </p>
 
         <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 18px 0;">
@@ -181,7 +202,7 @@ export const trainingRegisterService = {
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Date:</td>
-              <td style="padding: 6px 0;">${register.date}</td>
+              <td style="padding: 6px 0;">${formattedDate}</td>
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Mode of Training:</td>
@@ -193,7 +214,7 @@ export const trainingRegisterService = {
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Timing:</td>
-              <td style="padding: 6px 0;">${register.startTime} - ${register.endTime}</td>
+              <td style="padding: 6px 0;">${startTime24} - ${endTime24}</td>
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Signing Order:</td>
@@ -209,7 +230,7 @@ export const trainingRegisterService = {
         </div>
 
         <p style="font-size: 12px; color: #64748b; line-height: 1.5; border-top: 1px solid #f1f5f9; padding-top: 12px;">
-          Note: The Training Register must be opened and the reference material reviewed before your digital signature can be recorded. Once you sign, the next attendee will be automatically notified.
+          Please open and review the training register before signing. Once you sign, the next attendee will be automatically notified.
         </p>
       </div>
     `;
@@ -218,7 +239,7 @@ export const trainingRegisterService = {
     if (targetEmail) {
       emailResult = await this.sendEmail(
         targetEmail,
-        `Action Required: Digital Signature for Training - ${register.trainingTitle}`,
+        `Review Training Register: Signature Required`,
         html
       );
     }
@@ -230,8 +251,8 @@ export const trainingRegisterService = {
           userId: targetUid,
           notificationType: 'training_register_attendee_sign',
           relatedRecordId: register.id,
-          title: 'Training Register Signature Required',
-          message: `Please open and review the training register before signing: ${register.trainingTitle} (${register.date})`,
+          title: 'Review Training Register',
+          message: 'Please open and review the training register before signing.',
           type: 'warning',
           link: `/training-registers/${register.id}`
         });
@@ -261,19 +282,20 @@ export const trainingRegisterService = {
 
     const targetEmail = (resolved.email || register.trainerEmail)?.trim();
     const targetUid = resolved.uid || register.trainerId;
+    const formattedDate = formatDate(register.date);
 
     const registerUrl = `${appUrl}/training-registers/${register.id}`;
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff;">
         <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px;">
-          <h2 style="color: #0f172a; margin: 0; font-size: 20px;">All Attendees Signed - Trainer Signature Required</h2>
+          <h2 style="color: #0f172a; margin: 0; font-size: 20px;">Review Training Register</h2>
           <p style="color: #64748b; font-size: 13px; margin: 4px 0 0;">Document Ref: ${register.templateDocCode} ${register.templateVersion}</p>
         </div>
 
         <p style="font-size: 15px; color: #1e293b;">Dear <strong>${register.trainerName}</strong>,</p>
         
         <p style="font-size: 14px; color: #334155; line-height: 1.6;">
-          All <strong>${register.attendees.length}</strong> attendees have completed their digital signatures for your training session:
+          All <strong>${register.attendees.length}</strong> attendees have completed their digital signatures. Please open and review the training register before signing.
         </p>
 
         <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 16px; margin: 18px 0;">
@@ -284,7 +306,7 @@ export const trainingRegisterService = {
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Date:</td>
-              <td style="padding: 6px 0;">${register.date}</td>
+              <td style="padding: 6px 0;">${formattedDate}</td>
             </tr>
             <tr>
               <td style="padding: 6px 0; font-weight: bold;">Total Attendees:</td>
@@ -294,7 +316,7 @@ export const trainingRegisterService = {
         </div>
 
         <p style="font-size: 14px; color: #334155;">
-          Please open the Training Register, review the completed attendance and training material, and apply your Trainer signature to finalize and release it to the Quality and IT teams.
+          Please open and review the training register before signing to finalize and release it to the Quality and IT teams.
         </p>
 
         <div style="text-align: center; margin: 28px 0;">
@@ -309,7 +331,7 @@ export const trainingRegisterService = {
     if (targetEmail) {
       emailResult = await this.sendEmail(
         targetEmail,
-        `Action Required: Trainer Signature Needed - ${register.trainingTitle}`,
+        `Review Training Register: Trainer Signature Required`,
         html
       );
     }
@@ -321,8 +343,8 @@ export const trainingRegisterService = {
           userId: targetUid,
           notificationType: 'training_register_trainer_sign',
           relatedRecordId: register.id,
-          title: 'Trainer Signature Required',
-          message: `All attendees have signed. Please open and review the register, then provide your Trainer signature for: ${register.trainingTitle}`,
+          title: 'Review Training Register',
+          message: 'Please open and review the training register before signing.',
           type: 'info',
           link: `/training-registers/${register.id}`
         });
@@ -390,7 +412,7 @@ export const trainingRegisterService = {
             </tr>
             <tr>
               <td style="padding: 5px 0; font-weight: bold;">Date &amp; Time:</td>
-              <td style="padding: 5px 0;">${register.date} (${register.startTime} - ${register.endTime})</td>
+              <td style="padding: 5px 0;">${formatDate(register.date)} (${normalizeTimeTo24h(register.startTime) || register.startTime} - ${normalizeTimeTo24h(register.endTime) || register.endTime})</td>
             </tr>
             <tr>
               <td style="padding: 5px 0; font-weight: bold;">Mode of Training:</td>
@@ -398,7 +420,7 @@ export const trainingRegisterService = {
             </tr>
             <tr>
               <td style="padding: 5px 0; font-weight: bold;">Trainer Name:</td>
-              <td style="padding: 5px 0;">${register.trainerName} (Signed on ${register.trainerSignedDate || register.date})</td>
+              <td style="padding: 5px 0;">${register.trainerName} (Signed on ${formatDate(register.trainerSignedDate || register.date)})</td>
             </tr>
             <tr>
               <td style="padding: 5px 0; font-weight: bold;">Assessment Conducted:</td>
@@ -441,7 +463,7 @@ export const trainingRegisterService = {
     for (const email of recipients) {
       const res = await this.sendEmail(
         email,
-        `Completed Training Register: ${register.trainingTitle} (${register.date})`,
+        `Completed Training Register: ${register.trainingTitle} (${formatDate(register.date)})`,
         html
       );
       if (res.sent) {
@@ -458,11 +480,18 @@ export const trainingRegisterService = {
     branding?: { logoUrl?: string; companyName?: string; appName?: string },
     options?: { lifecycleSummary?: LifecycleReportSummary }
   ): Promise<void> {
+    const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable')
+    ]);
     const doc = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',
       format: 'a4'
     });
+    const formattedRegDate = formatDate(register.date);
+    const startTime24 = normalizeTimeTo24h(register.startTime) || register.startTime || 'N/A';
+    const endTime24 = normalizeTimeTo24h(register.endTime) || register.endTime || 'N/A';
 
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -522,9 +551,12 @@ export const trainingRegisterService = {
     // Row 5: Assessment conducted | Yes / No (If no then comment)
     
     const modeString = `Mode of Training: ${register.modeOfTraining}`;
+    const trainerSignedDisplay = register.trainerSignedDate
+      ? formatDate(register.trainerSignedDate)
+      : formattedRegDate;
     const trainerSigFallback = register.trainerSignedDate 
-      ? `Signed: ${register.trainerSignedDate}` 
-      : (register.trainerSignatureData ? `Signed: ${register.date}` : 'Pending');
+      ? `Signed: ${trainerSignedDisplay}` 
+      : (register.trainerSignatureData ? `Signed: ${formattedRegDate}` : 'Pending');
 
     autoTable(doc, {
       startY: formStartY,
@@ -545,14 +577,14 @@ export const trainingRegisterService = {
         ],
         [
           { content: 'Date', styles: { fontStyle: 'bold', cellWidth: 38 } },
-          { content: register.date || 'N/A', styles: { cellWidth: 52 } },
+          { content: formattedRegDate || 'N/A', styles: { cellWidth: 52 } },
           { content: modeString, colSpan: 2, styles: { fontStyle: 'bold' } }
         ],
         [
           { content: 'Start Time', styles: { fontStyle: 'bold', cellWidth: 38 } },
-          { content: register.startTime || 'N/A', styles: { cellWidth: 52 } },
+          { content: startTime24, styles: { cellWidth: 52 } },
           { content: 'End Time', styles: { fontStyle: 'bold', cellWidth: 32 } },
-          { content: register.endTime || 'N/A' }
+          { content: endTime24 }
         ],
         [
           { content: 'Trainer Name', styles: { fontStyle: 'bold', cellWidth: 38 } },
@@ -569,14 +601,7 @@ export const trainingRegisterService = {
         [
           { content: 'Assessment conducted', styles: { fontStyle: 'bold', cellWidth: 38 } },
           { content: assessmentText, colSpan: 3 }
-        ],
-        ...(register.documentTitle || register.documentCode ? [[
-          { content: 'SOP / Material Reviewed', styles: { fontStyle: 'bold' as const, cellWidth: 38 } },
-          {
-            content: `${register.documentTitle || 'Training Document'}${register.documentCode ? ` (${register.documentCode}${formatQuestionnaireVersion(register.documentVersion) ? ` ${formatQuestionnaireVersion(register.documentVersion)}` : ''})` : ''} — Mandatory pre-signature review ${register.requireDocumentReview !== false ? 'enforced' : 'optional'}`,
-            colSpan: 3
-          }
-        ]] : [])
+        ]
       ],
       margin: { left: margin, right: margin },
       didDrawCell: (data) => {
@@ -799,14 +824,15 @@ export const trainingRegisterService = {
     // Append Final Audit Report pages when combined download is requested
     const sanitizedTitle = (register.trainingTitle || 'Training_Register').replace(/[^a-zA-Z0-9]/g, '_');
     if (options?.lifecycleSummary) {
+      const { appendFinalAuditReportPagesToDoc } = await import('../utils/finalAuditReportPdf');
       await appendFinalAuditReportPagesToDoc(doc, options.lifecycleSummary, branding, {
         startOnNewPage: true
       });
-      doc.save(`Training_Register_${sanitizedTitle}_${register.date}_With_Final_Audit_Report.pdf`);
+      doc.save(`Training_Register_${sanitizedTitle}_${formattedRegDate}_With_Final_Audit_Report.pdf`);
       return;
     }
 
     // Filename: Training_Register_[Title]_[Date].pdf
-    doc.save(`Training_Register_${sanitizedTitle}_${register.date}.pdf`);
+    doc.save(`Training_Register_${sanitizedTitle}_${formattedRegDate}.pdf`);
   }
 };

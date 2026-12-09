@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
 import { 
   Download, 
   FileSpreadsheet, 
@@ -23,9 +23,6 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn, formatDate, formatDateTime, formatSignatureDate, formatId, formatQuestionnaireVersion, normalizeSyMetricText } from '../lib/utils';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
 import { useAuth } from '../contexts/AuthContext';
 import { firestoreService, where } from '../services/firestoreService';
 import { trainingRegisterService } from '../services/trainingRegisterService';
@@ -41,12 +38,6 @@ import {
   LifecycleReportSummary,
   matchesSubmissionOrAssignmentLog
 } from '../utils/auditLifecycle';
-import {
-  appendAuditLogsReportPagesToDoc,
-  appendFinalAuditReportPagesToDoc,
-  generateAuditLogsListPdf,
-  generateFinalAuditReportPdf
-} from '../utils/finalAuditReportPdf';
 
 export default function Reports() {
   const { user: currentUser, branding } = useAuth();
@@ -203,6 +194,7 @@ export default function Reports() {
   };
 
   const handleView = async (reportType: string) => {
+    const t0 = performance.now();
     setExporting(true);
     try {
       const [subs, evals, allUsers, depts, temps, assigns] = await Promise.all([
@@ -216,8 +208,12 @@ export default function Reports() {
 
       let { filteredSubs, filteredEvals } = applyFilters(subs, evals, allUsers, assigns);
 
-      // Sort by date descending (Date-wise)
-      filteredSubs.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+      // Sort by newest date descending (newest first)
+      filteredSubs.sort((a, b) => {
+        const bTs = new Date(b.submittedAt || (b as any).createdAt || 0).getTime() || 0;
+        const aTs = new Date(a.submittedAt || (a as any).createdAt || 0).getTime() || 0;
+        return bTs - aTs;
+      });
 
       let data: any[] = [];
       let headers: string[] = [];
@@ -320,6 +316,7 @@ export default function Reports() {
       }
 
       setPreviewData({ title: reportType, headers, rows: data });
+      console.info(`[Perf] Reports.handleView(${reportType}) completed in ${(performance.now() - t0).toFixed(1)}ms`);
     } catch (error) {
       console.error('View failed:', error);
       toast.error('Failed to load report preview.');
@@ -412,7 +409,11 @@ export default function Reports() {
   const downloadIndividualReport = async (submissionId: string, withFinalAuditReport = false) => {
     setExporting(true);
     try {
-      const { submission, evaluation, user, assignment, template, reviewer, dept } = await fetchIndividualReportData(submissionId);
+      const [{ submission, evaluation, user, assignment, template, reviewer, dept }, { jsPDF }, { default: autoTable }] = await Promise.all([
+        fetchIndividualReportData(submissionId),
+        import('jspdf'),
+        import('jspdf-autotable')
+      ]);
 
       const doc = new jsPDF();
       const primaryColor = branding.primaryColor || '#0f172a';
@@ -651,6 +652,7 @@ export default function Reports() {
             templateConfig: tmplCfg
           });
         }
+        const { appendFinalAuditReportPagesToDoc } = await import('../utils/finalAuditReportPdf');
         await appendFinalAuditReportPagesToDoc(doc, lifecycleSummary, branding, {
           startOnNewPage: true
         });
@@ -763,7 +765,10 @@ export default function Reports() {
   }) => {
     setExportingAuditPdf(true);
     try {
-      const summary = await buildRowAuditSummary(params);
+      const [summary, { generateFinalAuditReportPdf }] = await Promise.all([
+        buildRowAuditSummary(params),
+        import('../utils/finalAuditReportPdf')
+      ]);
       if (!summary) {
         toast.error('No audit trail records found for this report.');
         return;
@@ -849,17 +854,20 @@ export default function Reports() {
       const { filteredSubs } = applyFilters(subs, evals, allUsers, assigns);
       const submissionIds = new Set(filteredSubs.map((s) => s.id));
       const assignmentIds = new Set(filteredSubs.map((s) => s.assignmentId).filter(Boolean) as string[]);
-      const relatedLogs = await fetchMatchingEnrichedAuditLogs({
-        submissionIds,
-        assignmentIds,
-        userId: filters.userId,
-        subs,
-        assigns,
-        evals,
-        temps,
-        allUsers,
-        depts
-      });
+      const [relatedLogs, { generateAuditLogsListPdf }] = await Promise.all([
+        fetchMatchingEnrichedAuditLogs({
+          submissionIds,
+          assignmentIds,
+          userId: filters.userId,
+          subs,
+          assigns,
+          evals,
+          temps,
+          allUsers,
+          depts
+        }),
+        import('../utils/finalAuditReportPdf')
+      ]);
       await generateAuditLogsListPdf(relatedLogs, `${reportType} — Final Audit Report`, branding, {
         filenamePrefix: `${reportType.toLowerCase().replace(/\s+/g, '_')}_final_audit_report`,
         status: `${relatedLogs.length} Audited Event${relatedLogs.length === 1 ? '' : 's'}`
@@ -882,11 +890,14 @@ export default function Reports() {
     try {
       const submissionIds = new Set(summaryReportData.items.map((i) => i.submissionId).filter(Boolean) as string[]);
       const assignmentIds = new Set(summaryReportData.items.map((i) => i.assignmentId).filter(Boolean) as string[]);
-      const relatedLogs = await fetchMatchingEnrichedAuditLogs({
-        submissionIds,
-        assignmentIds,
-        userId: summaryUserId
-      });
+      const [relatedLogs, { generateAuditLogsListPdf }] = await Promise.all([
+        fetchMatchingEnrichedAuditLogs({
+          submissionIds,
+          assignmentIds,
+          userId: summaryUserId
+        }),
+        import('../utils/finalAuditReportPdf')
+      ]);
       await generateAuditLogsListPdf(
         relatedLogs,
         `User Assessment Summary (${summaryReportData.userName}) — Final Audit Report`,
@@ -919,8 +930,12 @@ export default function Reports() {
 
       let { filteredSubs, filteredEvals } = applyFilters(subs, evals, allUsers, assigns);
 
-      // Sort by date descending (Date-wise)
-      filteredSubs.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+      // Sort by newest date descending (newest first)
+      filteredSubs.sort((a, b) => {
+        const bTs = new Date(b.submittedAt || (b as any).createdAt || 0).getTime() || 0;
+        const aTs = new Date(a.submittedAt || (a as any).createdAt || 0).getTime() || 0;
+        return bTs - aTs;
+      });
 
       let data: any[] = [];
       let headers: string[] = [];
@@ -1025,6 +1040,7 @@ export default function Reports() {
       }
 
       if (format === 'excel') {
+        const XLSX = await import('xlsx');
         const wsData = [
           [reportCompanyName],
           [reportType],
@@ -1038,6 +1054,10 @@ export default function Reports() {
         XLSX.utils.book_append_sheet(wb, ws, 'Report');
         XLSX.writeFile(wb, `${filename}.xlsx`);
       } else {
+        const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+          import('jspdf'),
+          import('jspdf-autotable')
+        ]);
         const doc = new jsPDF();
         
         // Add consistent Branding preserving aspect ratio (without AssessPro)
@@ -1069,17 +1089,20 @@ export default function Reports() {
         if (withFinalAuditReport) {
           const submissionIds = new Set(filteredSubs.map((s) => s.id));
           const assignmentIds = new Set(filteredSubs.map((s) => s.assignmentId).filter(Boolean) as string[]);
-          const relatedLogs = await fetchMatchingEnrichedAuditLogs({
-            submissionIds,
-            assignmentIds,
-            userId: filters.userId,
-            subs,
-            assigns,
-            evals,
-            temps,
-            allUsers,
-            depts
-          });
+          const [relatedLogs, { appendAuditLogsReportPagesToDoc }] = await Promise.all([
+            fetchMatchingEnrichedAuditLogs({
+              submissionIds,
+              assignmentIds,
+              userId: filters.userId,
+              subs,
+              assigns,
+              evals,
+              temps,
+              allUsers,
+              depts
+            }),
+            import('../utils/finalAuditReportPdf')
+          ]);
           await appendAuditLogsReportPagesToDoc(doc, relatedLogs, `${reportType} — Final Audit Report`, branding, {
             startOnNewPage: true,
             status: `${relatedLogs.length} Audited Event${relatedLogs.length === 1 ? '' : 's'}`
@@ -1111,6 +1134,7 @@ export default function Reports() {
     overrideDepts?: Department[],
     overrideTemps?: Template[]
   ) => {
+    const t0 = performance.now();
     setSummaryLoading(true);
     try {
       // Exclusively query assessment records; ignore training registers
@@ -1156,8 +1180,7 @@ export default function Reports() {
         return true;
       };
 
-      let items: Array<{
-        sNo: number;
+      interface RawSummaryItem {
         title: string;
         type: string;
         assignedDate: string;
@@ -1170,7 +1193,11 @@ export default function Reports() {
         assignmentId?: string;
         templateId?: string;
         employeeUid?: string;
-      }> = [];
+        sortTs: number;
+        tieTs: number;
+      }
+
+      const rawItems: RawSummaryItem[] = [];
 
       let totalAssigned = 0;
       let totalCompleted = 0;
@@ -1229,8 +1256,12 @@ export default function Reports() {
             totalPending++;
           }
 
-          items.push({
-            sNo: items.length + 1,
+          const primaryDateStr = evaluation?.reviewedAt || userSub?.submittedAt || assign.createdAt || assign.startDate || '';
+          const assignedDateRaw = assign.createdAt || assign.startDate || '';
+          const sortTs = new Date(primaryDateStr || 0).getTime() || 0;
+          const tieTs = new Date(assignedDateRaw || 0).getTime() || 0;
+
+          rawItems.push({
             title: template?.name || 'Assessment Test',
             type: 'Assessment Test',
             assignedDate: formatDate(assign.createdAt || assign.startDate),
@@ -1242,10 +1273,20 @@ export default function Reports() {
             submissionId: userSub?.id,
             assignmentId: assign.id,
             templateId: assign.templateId,
-            employeeUid: u.uid
+            employeeUid: u.uid,
+            sortTs,
+            tieTs
           });
         }
       }
+
+      // Sort newest-first before numbering S.No (applies identically to table + Excel + PDF)
+      rawItems.sort((a, b) => (b.sortTs - a.sortTs) || (b.tieTs - a.tieTs));
+
+      const items = rawItems.map(({ sortTs: _s, tieTs: _t, ...item }, idx) => ({
+        sNo: idx + 1,
+        ...item
+      }));
 
       const passRate = totalCompleted > 0 ? ((totalPass / totalCompleted) * 100).toFixed(1) : '0';
 
@@ -1262,6 +1303,7 @@ export default function Reports() {
         passRate,
         items
       });
+      console.info(`[Perf] Reports.handleGenerateSummaryReport (${items.length} rows) completed in ${(performance.now() - t0).toFixed(1)}ms`);
     } catch (err) {
       console.error('Failed to generate summary report:', err);
       toast.error('Failed to load user summary report.');
@@ -1291,6 +1333,7 @@ export default function Reports() {
       ]);
 
       if (format === 'excel') {
+        const XLSX = await import('xlsx');
         const wsData = [
           [reportCompanyName],
           ['User Assessment Performance Summary Report'],
@@ -1315,6 +1358,10 @@ export default function Reports() {
         XLSX.writeFile(wb, `${filename}.xlsx`);
         toast.success('Summary report exported to Excel');
       } else {
+        const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+          import('jspdf'),
+          import('jspdf-autotable')
+        ]);
         const doc = new jsPDF();
         const { nextY } = await drawPdfBrandingHeader(doc, branding, {
           margin: 14,
@@ -1365,11 +1412,14 @@ export default function Reports() {
         if (withFinalAuditReport) {
           const submissionIds = new Set(summaryReportData.items.map((i) => i.submissionId).filter(Boolean) as string[]);
           const assignmentIds = new Set(summaryReportData.items.map((i) => i.assignmentId).filter(Boolean) as string[]);
-          const relatedLogs = await fetchMatchingEnrichedAuditLogs({
-            submissionIds,
-            assignmentIds,
-            userId: summaryUserId
-          });
+          const [relatedLogs, { appendAuditLogsReportPagesToDoc }] = await Promise.all([
+            fetchMatchingEnrichedAuditLogs({
+              submissionIds,
+              assignmentIds,
+              userId: summaryUserId
+            }),
+            import('../utils/finalAuditReportPdf')
+          ]);
           await appendAuditLogsReportPagesToDoc(
             doc,
             relatedLogs,
@@ -1402,15 +1452,16 @@ export default function Reports() {
     }
   };
 
-  const filteredUsersForSummary = users.filter(u => {
-    if (!summaryUserFilterText.trim()) return true;
-    const q = summaryUserFilterText.toLowerCase().trim();
-    return (
+  const deferredSummaryUserFilter = useDeferredValue(summaryUserFilterText);
+  const filteredUsersForSummary = useMemo(() => {
+    if (!deferredSummaryUserFilter.trim()) return users;
+    const q = deferredSummaryUserFilter.toLowerCase().trim();
+    return users.filter(u =>
       u.displayName?.toLowerCase().includes(q) ||
       u.email?.toLowerCase().includes(q) ||
       u.employeeId?.toLowerCase().includes(q)
     );
-  });
+  }, [users, deferredSummaryUserFilter]);
 
   return (
     <div className="space-y-6">
@@ -2495,6 +2546,7 @@ export default function Reports() {
                   onClick={async () => {
                     setExportingAuditPdf(true);
                     try {
+                      const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
                       await generateFinalAuditReportPdf(individualLifecycleSummary, branding);
                       toast.success('Final Audit Report PDF downloaded');
                     } catch (err) {
@@ -2590,6 +2642,7 @@ export default function Reports() {
                 onClick={async () => {
                   setExportingAuditPdf(true);
                   try {
+                    const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
                     await generateFinalAuditReportPdf(auditModalSummary, branding);
                     toast.success('Final Audit Report PDF downloaded');
                   } catch (err) {
