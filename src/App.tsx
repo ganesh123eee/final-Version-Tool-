@@ -536,6 +536,7 @@ export default function App() {
                       <Route path="/" element={<ProtectedRoute requiredPermissions={['view_dashboard']} fallbackPath="/my-assessments"><Dashboard /></ProtectedRoute>} />
                       <Route path="/my-assessments" element={<MyAssessments />} />
                       <Route path="/templates" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateList /></ProtectedRoute>} />
+                      <Route path="/templates/department/:departmentId" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateList /></ProtectedRoute>} />
                       <Route path="/templates/new" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
                       <Route path="/templates/edit/:id" element={<ProtectedRoute requiredPermissions={['manage_templates']}><TemplateEditor /></ProtectedRoute>} />
                       <Route path="/assignments" element={<ProtectedRoute requiredPermissions={['manage_assignments']}><AssignmentList /></ProtectedRoute>} />

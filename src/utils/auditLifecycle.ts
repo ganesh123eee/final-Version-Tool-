@@ -531,9 +531,18 @@ export function enrichAuditLogEntry(
 
   const when = log.when || inferDefaultAuditWhen(log.action, log.module, log.details);
   const why = log.why || inferAuditReason(log.action, log.module, log.details);
+  const rawTitle = log.entityTitle;
+  const resolvedEntityTitle =
+    rawTitle &&
+    matchedAssign?.isReassessment &&
+    !rawTitle.toLowerCase().includes('re-assessment') &&
+    !rawTitle.toLowerCase().includes('reassessment')
+      ? `${rawTitle} (Re-Assessment)`
+      : rawTitle;
 
   return {
     ...log,
+    entityTitle: resolvedEntityTitle,
     changes: sanitizeAuditChanges(log.changes),
     details: sanitizeAuditDetails(log.details),
     resolvedEntityType,
@@ -760,7 +769,8 @@ export function buildEvaluationReportLifecycle(params: {
   const qaRecipients = resolveQaRecipients(users, templateConfig);
 
   const templateVer = formatQuestionnaireVersion(template?.version);
-  const entityTitle = `${template?.name || 'Assessment'}${templateVer ? ` (${templateVer})` : ''} — ${
+  const reassessmentTag = assignment?.isReassessment ? ' (Re-Assessment)' : '';
+  const entityTitle = `${template?.name || 'Assessment'}${reassessmentTag}${templateVer ? ` (${templateVer})` : ''} — ${
     submission ? candidateActor.name : targetCandidates.map((t) => t.name).join(', ') || 'Assigned'
   }`;
 

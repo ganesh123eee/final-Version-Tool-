@@ -6,6 +6,8 @@ import dotenv from "dotenv";
 import fs from "fs";
 import { initializeApp } from "firebase/app";
 import { getFirestore, doc, getDoc, deleteDoc, collection, query, where, getDocs, limit } from "firebase/firestore";
+import { GoogleGenAI } from "@google/genai";
+import mammoth from "mammoth";
 
 dotenv.config();
 
@@ -61,11 +63,328 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: "20mb" }));
+
+  // Shared server-side Gemini client
+  const getGeminiClient = () => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) return null;
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+  };
 
   // API Routes
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
+  });
+
+  app.post("/api/templates/parse-questions", async (req, res) => {
+    try {
+      const { fileName, mimeType, base64Data } = req.body || {};
+      if (typeof fileName !== "string" || !fileName.trim() || typeof base64Data !== "string" || !base64Data.trim()) {
+        return res.status(400).json({ error: "A valid file name and document payload are required." });
+      }
+
+      const lowerName = fileName.toLowerCase().trim();
+      if (lowerName.endsWith(".doc")) {
+        return res.status(400).json({ error: "Legacy .doc format is not supported. Please upload a .docx or .pdf document." });
+      }
+      const isPdf = lowerName.endsWith(".pdf") || mimeType === "application/pdf";
+      const isDocx =
+        lowerName.endsWith(".docx") ||
+        mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+      if (!isPdf && !isDocx) {
+        return res.status(400).json({ error: "Unsupported file format. Only .docx and .pdf files are supported." });
+      }
+
+      const cleanBase64 = base64Data.includes(",") ? base64Data.split(",").pop() || "" : base64Data;
+      const buffer = Buffer.from(cleanBase64, "base64");
+      const maxBytes = 10 * 1024 * 1024;
+
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: "The uploaded file is empty (0 bytes)." });
+      }
+      if (buffer.length > maxBytes) {
+        return res.status(413).json({ error: "File size exceeds the 10 MB maximum limit." });
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        return res.status(500).json({ error: "Gemini API key is not configured. Please check Settings > Secrets." });
+      }
+
+      const defaultTemplateName = fileName
+        .replace(/\.(docx|pdf)$/i, "")
+        .trim();
+
+      let extractedDocxHtml = "";
+      if (isDocx) {
+        try {
+          const [htmlRes, rawRes] = await Promise.all([
+            mammoth.convertToHtml({ buffer }),
+            mammoth.extractRawText({ buffer })
+          ]);
+          const plainText = (rawRes.value || "").trim();
+          if (plainText.length < 10) {
+            return res.status(422).json({
+              error: "The uploaded Word (.docx) document appears empty or contains no readable text."
+            });
+          }
+          extractedDocxHtml = htmlRes.value || plainText;
+        } catch (err: any) {
+          console.error("Failed to read .docx file:", err);
+          return res.status(422).json({
+            error: "Unable to read this Word (.docx) file. Please ensure it is a valid, unencrypted .docx document."
+          });
+        }
+      }
+
+      const systemInstruction = `You extract structured assessment questions strictly from uploaded training/SOP documents.
+Rules:
+1. Extract ONLY questions explicitly present in the document. Never invent or hallucinate questions.
+2. For multiple choice questions, use type "mcq" and extract every option cleanly (strip leading "A.", "B)", "(1)" option markers if present so each option contains only the option text).
+3. For True/False questions, use type "true_false".
+4. For open-ended, essay, or paragraph explanation questions (with no fixed answer choices), use type "descriptive".
+5. For short fill-in / factual questions without options, use "short_answer" if a short answer key is provided, otherwise use "descriptive" if it is an open descriptive question.
+6. Identify "correctAnswer" ONLY when explicitly marked in the document (e.g., "Answer: B", "Correct: ...", bold/<strong> text on an option, underline, checkmark ✓, or an Answer Key section at the end).
+   - For "mcq", return the exact text of the marked option (or its letter if needed).
+   - For "true_false", return "True" or "False".
+   - If NO correct answer is indicated in the document for a question, return "" (empty string). NEVER guess an unmarked answer.
+7. Strip leading question numbers like "1.", "Q1.", "1)" from "text".
+8. If the file is a scanned/image-only PDF with illegible text or contains no extractable questions, set "unreadableOrScanned": true and "questions": [].`;
+
+      const schema = {
+        type: "object",
+        properties: {
+          unreadableOrScanned: { type: "boolean" },
+          description: { type: "string" },
+          instructions: { type: "string" },
+          skillCategory: { type: "string" },
+          difficulty: { type: "string", enum: ["easy", "medium", "hard"] },
+          questions: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                text: { type: "string" },
+                type: { type: "string", enum: ["mcq", "true_false", "descriptive", "short_answer", "multi_select"] },
+                options: { type: "array", items: { type: "string" } },
+                correctAnswer: { type: "string" },
+                marks: { type: "number" }
+              },
+              required: ["text", "type"]
+            }
+          }
+        },
+        required: ["unreadableOrScanned", "questions"]
+      };
+
+      const inputContent = isPdf
+        ? [
+            {
+              type: "document" as const,
+              mime_type: "application/pdf",
+              data: cleanBase64
+            },
+            {
+              type: "text" as const,
+              text: `Extract all assessment questions, options, question types, and any explicitly marked correct answers from "${fileName}".`
+            }
+          ]
+        : `Analyze the following HTML extracted from Word document "${fileName}" (note <strong>/<b> tags often indicate correct answers) and extract all assessment questions, options, question types, and explicitly marked correct answers:\n\n${extractedDocxHtml.slice(0, 180000)}`;
+
+      const runExtraction = () =>
+        ai.interactions.create({
+          model: "gemini-4-hydrogen",
+          input: inputContent,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: "low" },
+          store: false,
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema
+          }
+        });
+
+      let interaction: any;
+      try {
+        interaction = await runExtraction();
+      } catch (firstErr: any) {
+        const firstStatus = Number(firstErr?.status || firstErr?.statusCode || 0);
+        const firstMsg = String(firstErr?.message || "");
+        if (firstStatus === 503 || firstMsg.includes("503") || firstMsg.includes("high demand") || firstMsg.includes("UNAVAILABLE")) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          interaction = await runExtraction();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const rawOutput = interaction.output_text?.trim();
+      if (!rawOutput) {
+        return res.status(502).json({ error: "No response received from question extraction service." });
+      }
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(rawOutput);
+      } catch {
+        return res.status(502).json({ error: "Could not parse extracted questions response. Please try again." });
+      }
+
+      const rawQuestions = Array.isArray(parsed?.questions) ? parsed.questions : [];
+      if (parsed?.unreadableOrScanned && rawQuestions.length === 0) {
+        return res.status(422).json({
+          error: isPdf
+            ? "Could not extract readable text from this PDF (it may be scanned or image-only). Please upload a text-based PDF or Word (.docx) document."
+            : "No readable questions were found in this document."
+        });
+      }
+
+      const stripOptionPrefix = (opt: string) =>
+        String(opt || "")
+          .replace(/^\s*(?:\(?[A-Za-z0-9]{1,2}[.)]\s*)/, "")
+          .trim();
+
+      const cleanedQuestions = rawQuestions
+        .map((q: any, idx: number) => {
+          const text = String(q?.text || "").replace(/^\s*(?:Q\.?\s*\d+|\d+[.)])\s*/i, "").trim();
+          if (!text) return null;
+
+          let type: "mcq" | "true_false" | "short_answer" | "descriptive" | "multi_select" =
+            ["mcq", "true_false", "descriptive", "short_answer", "multi_select"].includes(q?.type)
+              ? q.type
+              : "mcq";
+
+          let options: string[] | undefined;
+          if (type === "mcq" || type === "multi_select") {
+            const rawOpts = Array.isArray(q?.options)
+              ? q.options.map((o: any) => stripOptionPrefix(String(o || ""))).filter(Boolean)
+              : [];
+            if (rawOpts.length >= 2) {
+              options = rawOpts;
+            } else {
+              // No choices present in doc -> fallback cleanly to descriptive
+              type = "descriptive";
+              options = undefined;
+            }
+          }
+
+          let correctAnswer: string | string[] | undefined = undefined;
+          const rawAns = String(q?.correctAnswer || "").trim();
+
+          if (type === "mcq" && options) {
+            if (rawAns) {
+              const strippedAns = stripOptionPrefix(rawAns);
+              const exactMatch = options.find(
+                (o) => o.toLowerCase() === rawAns.toLowerCase() || o.toLowerCase() === strippedAns.toLowerCase()
+              );
+              if (exactMatch) {
+                correctAnswer = exactMatch;
+              } else {
+                // Match single-letter answer reference like "A", "B", "Option C", "Answer: D"
+                const letterMatch = rawAns.match(/(?:answer\s*[:\-]?\s*|option\s*)?([A-Za-z])\b/i);
+                if (letterMatch) {
+                  const optIndex = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+                  if (optIndex >= 0 && optIndex < options.length) {
+                    correctAnswer = options[optIndex];
+                  }
+                }
+              }
+            }
+          } else if (type === "multi_select" && options) {
+            if (rawAns) {
+              const parts = rawAns.split(/[,;|]/).map((s) => stripOptionPrefix(s)).filter(Boolean);
+              const matched = parts
+                .map((p) => {
+                  const found = options!.find((o) => o.toLowerCase() === p.toLowerCase());
+                  if (found) return found;
+                  const letter = p.match(/^([A-Za-z])$/);
+                  if (letter) {
+                    const idx2 = letter[1].toUpperCase().charCodeAt(0) - 65;
+                    return options![idx2];
+                  }
+                  return "";
+                })
+                .filter(Boolean);
+              if (matched.length > 0) correctAnswer = matched;
+            }
+          } else if (type === "true_false") {
+            if (/^(true|t|yes)$/i.test(rawAns)) correctAnswer = "True";
+            else if (/^(false|f|no)$/i.test(rawAns)) correctAnswer = "False";
+          } else if (type === "short_answer") {
+            if (rawAns) correctAnswer = rawAns;
+          }
+
+          const hasAnswer =
+            type === "descriptive" ||
+            (Array.isArray(correctAnswer) ? correctAnswer.length > 0 : Boolean(correctAnswer && String(correctAnswer).trim()));
+
+          return {
+            id: `imp_${Date.now().toString(36)}_${idx}`,
+            text,
+            type,
+            ...(options ? { options } : {}),
+            ...(correctAnswer !== undefined ? { correctAnswer } : {}),
+            marks: 0,
+            missingAnswer: !hasAnswer
+          };
+        })
+        .filter(Boolean) as Array<any>;
+
+      if (cleanedQuestions.length === 0) {
+        return res.status(422).json({
+          error: isPdf
+            ? "No valid questions were extracted from this PDF. If it is a scanned document, please upload a searchable PDF or Word (.docx) file."
+            : "No valid questions were found in this Word document."
+        });
+      }
+
+      const baseMark = Math.floor(100 / cleanedQuestions.length);
+      const remainder = 100 % cleanedQuestions.length;
+      const distributed = cleanedQuestions.map((q, i) => ({
+        ...q,
+        marks: i === cleanedQuestions.length - 1 ? baseMark + remainder : baseMark
+      }));
+
+      const missingAnswerCount = distributed.filter((q) => q.missingAnswer).length;
+
+      return res.json({
+        name: defaultTemplateName,
+        description: typeof parsed?.description === "string" ? parsed.description.trim() : "",
+        instructions: typeof parsed?.instructions === "string" ? parsed.instructions.trim() : "",
+        skillCategory: typeof parsed?.skillCategory === "string" ? parsed.skillCategory.trim() : "",
+        duration: Math.max(15, distributed.length * 2),
+        difficulty: ["easy", "medium", "hard"].includes(parsed?.difficulty) ? parsed.difficulty : "medium",
+        passMark: 80,
+        totalMarks: 100,
+        questions: distributed,
+        sourceFileName: fileName,
+        missingAnswerCount
+      });
+    } catch (error: any) {
+      console.error("Error parsing question document:", error);
+      const status = Number(error?.status || error?.statusCode || 500);
+      const msg = String(error?.message || "Failed to extract questions from document.");
+
+      if (status === 400 || msg.includes("API_KEY_INVALID")) {
+        return res.status(400).json({ error: "Invalid Gemini API key. Please check Settings > Secrets." });
+      }
+      if (status === 403 || msg.includes("PERMISSION_DENIED")) {
+        return res.status(403).json({ error: "Gemini API access denied. Please check your API key in Settings > Secrets." });
+      }
+      if (status === 429 || msg.includes("RESOURCE_EXHAUSTED")) {
+        return res.status(429).json({ error: "Gemini API rate limit reached. Please wait a moment and try again." });
+      }
+      if (status === 503 || msg.includes("503") || msg.includes("high demand") || msg.includes("UNAVAILABLE")) {
+        return res.status(503).json({ error: "The question extraction service is temporarily busy. Please try again in a moment." });
+      }
+      return res.status(500).json({ error: msg });
+    }
   });
 
   const resolveScopedCol = (baseCollection: string, envId?: string) => {

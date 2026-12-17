@@ -90,6 +90,7 @@ export default function Reports() {
       assignmentId?: string;
       templateId?: string;
       employeeUid?: string;
+      isReassessment?: boolean;
     }>;
   } | null>(null);
 
@@ -233,7 +234,7 @@ export default function Reports() {
             user?.employeeId || 'N/A',
             user?.displayName || 'Unknown',
             dept?.name || 'N/A',
-            template?.name || 'Unknown',
+            { type: 'assessment', title: template?.name || 'Unknown', isReassessment: Boolean(assign?.isReassessment) },
             formatDate(s.submittedAt),
             evalData ? evalData.finalScore.toFixed(1) : '-',
             evalData?.result || 'Pending',
@@ -457,7 +458,8 @@ export default function Reports() {
 
       // Assessment Info
       const trainerName = reviewer?.displayName === 'System Admin' ? (user?.displayName || 'Super Admin') : (reviewer?.displayName || 'N/A');
-      doc.text(`SOP Name: ${template?.name || 'N/A'}`, 110, infoStartY);
+      const sopDisplayTitle = `${template?.name || 'N/A'}${assignment?.isReassessment ? ' (Re-Assessment)' : ''}`;
+      doc.text(`SOP Name: ${sopDisplayTitle}`, 110, infoStartY);
       doc.text(`SOP Version: ${formatQuestionnaireVersion(template?.version) || '—'}`, 110, infoStartY + 6);
       doc.text(`Trainer Name: ${trainerName}`, 110, infoStartY + 12);
       doc.text(`Submitted At: ${formatDateTime(submission.submittedAt)}`, 110, infoStartY + 18);
@@ -951,12 +953,13 @@ export default function Reports() {
           const template = temps.find(t => t.id === (s.templateId || assign?.templateId));
           const reviewer = allUsers.find(u => u.uid === evalData?.reviewerId);
           
+          const baseAssessmentName = template?.name || 'Unknown';
           return [
             index + 1,
             user?.employeeId || 'N/A',
             user?.displayName || 'Unknown',
             dept?.name || 'N/A',
-            template?.name || 'Unknown',
+            assign?.isReassessment ? `${baseAssessmentName} (Re-Assessment)` : baseAssessmentName,
             formatDate(s.submittedAt),
             evalData ? formatDate(evalData.reviewedAt) : '-',
             evalData ? evalData.finalScore.toFixed(1) : '-',
@@ -1193,6 +1196,7 @@ export default function Reports() {
         assignmentId?: string;
         templateId?: string;
         employeeUid?: string;
+        isReassessment?: boolean;
         sortTs: number;
         tieTs: number;
       }
@@ -1274,6 +1278,7 @@ export default function Reports() {
             assignmentId: assign.id,
             templateId: assign.templateId,
             employeeUid: u.uid,
+            isReassessment: Boolean(assign.isReassessment),
             sortTs,
             tieTs
           });
@@ -1323,7 +1328,7 @@ export default function Reports() {
       const headers = ['S.No', 'Assessment Title', 'Type', 'Assigned Date', 'Completed Date', 'Score', 'Result', 'Assigned Reviewer'];
       const rows = summaryReportData.items.map(item => [
         item.sNo,
-        item.title,
+        item.isReassessment ? `${item.title} (Re-Assessment)` : item.title,
         item.type,
         item.assignedDate,
         item.completedDate,
@@ -1830,7 +1835,16 @@ export default function Reports() {
                             {summaryUserId === 'all' && (
                               <td className="py-3.5 px-4 font-semibold text-slate-900">{item.employeeName || '-'}</td>
                             )}
-                            <td className="py-3.5 px-4 font-medium text-slate-900">{item.title}</td>
+                            <td className="py-3.5 px-4 font-medium text-slate-900">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span>{item.title}</span>
+                                {item.isReassessment && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                                    Re-Assessment
+                                  </span>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-3.5 px-4 text-slate-600">
                               <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-700">
                                 {item.type}
@@ -2175,6 +2189,7 @@ export default function Reports() {
                           {row.map((cell: any, j: number) => {
                             const headerLabel = previewData.headers[j];
                             const isActionCell = typeof cell === 'object' && cell?.type === 'action';
+                            const isAssessmentCell = typeof cell === 'object' && cell?.type === 'assessment';
                             const isResultCell = headerLabel === 'Result' && typeof cell === 'string';
                             const normalizedResult = isResultCell ? cell.toLowerCase() : '';
                             return (
@@ -2253,6 +2268,15 @@ export default function Reports() {
                                     >
                                       <History className="w-3.5 h-3.5" />
                                     </button>
+                                  </div>
+                                ) : isAssessmentCell ? (
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span>{cell.title}</span>
+                                    {cell.isReassessment && (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                                        Re-Assessment
+                                      </span>
+                                    )}
                                   </div>
                                 ) : isResultCell ? (
                                   <span
@@ -2383,7 +2407,14 @@ export default function Reports() {
                   <h4 className="font-semibold text-xs uppercase text-slate-500 tracking-wider border-b border-slate-200 pb-1.5">SOP Information</h4>
                   <div className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-2 text-sm">
                     <span className="text-slate-500">SOP Name:</span>
-                    <span className="font-medium text-slate-900 break-words">{selectedIndividualReport.template?.name || 'N/A'}</span>
+                    <span className="font-medium text-slate-900 break-words flex items-center gap-2 flex-wrap">
+                      <span>{selectedIndividualReport.template?.name || 'N/A'}</span>
+                      {selectedIndividualReport.assignment?.isReassessment && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                          Re-Assessment
+                        </span>
+                      )}
+                    </span>
                     <span className="text-slate-500">SOP Version:</span>
                     <span className="font-mono tabular-nums font-semibold text-primary">{formatQuestionnaireVersion(selectedIndividualReport.template?.version) || '—'}</span>
                     <span className="text-slate-500">Trainer Name:</span>

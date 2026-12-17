@@ -531,8 +531,12 @@ export default function AssignmentForm() {
                     );
                   })}
 
-                  {/* Uncategorized Templates */}
-                  {templates.filter(t => !t.departmentId).length > 0 && (
+                  {/* General / Unassigned Templates */}
+                  {(() => {
+                    const activeDeptIds = new Set(departments.map(d => d.id));
+                    const unassignedTemplates = templates.filter(t => !t.departmentId || !activeDeptIds.has(t.departmentId));
+                    if (unassignedTemplates.length === 0) return null;
+                    return (
                     <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
                       <button
                         type="button"
@@ -540,15 +544,18 @@ export default function AssignmentForm() {
                         aria-expanded={expandedDepts.includes('uncategorized')}
                         className="w-full flex items-center justify-between p-3 hover:bg-slate-50 transition-colors"
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2.5">
                           <Info className="w-4 h-4 text-slate-400" />
-                          <span className="font-semibold text-sm text-slate-900">Uncategorized</span>
+                          <span className="font-semibold text-sm text-slate-900">General / Unassigned</span>
+                          <span className="text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200 px-2 py-0.5 rounded-full tabular-nums">
+                            {unassignedTemplates.length} {unassignedTemplates.length === 1 ? 'Template' : 'Templates'}
+                          </span>
                         </div>
                         {expandedDepts.includes('uncategorized') ? <ChevronDown className="w-4 h-4 text-slate-500" /> : <ChevronRight className="w-4 h-4 text-slate-500" />}
                       </button>
                       {expandedDepts.includes('uncategorized') && (
                         <div className="p-2.5 space-y-2 bg-slate-50/70 border-t border-slate-200">
-                          {templates.filter(t => !t.departmentId).map(t => {
+                          {unassignedTemplates.map(t => {
                             const isSelected = !!formData.templateSelections[t.id];
                             const isTemplateExpanded = expandedTemplates.includes(t.id);
                             const selectedQuestions = formData.templateSelections[t.id] || [];
@@ -635,7 +642,8 @@ export default function AssignmentForm() {
                         </div>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
                 {templates.length === 0 && (
                   <p className="text-xs text-rose-600 mt-1.5 flex items-center gap-1.5">
