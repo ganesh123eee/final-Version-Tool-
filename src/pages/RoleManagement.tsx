@@ -208,16 +208,16 @@ export default function RoleManagement() {
             setNewRole({ name: '', description: '', permissions: [] });
             setIsModalOpen(true);
           }}
-          className="flex items-center gap-2 h-10 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs"
+          className="w-full sm:w-auto min-h-[44px] sm:min-h-0 flex items-center justify-center gap-2 h-11 sm:h-10 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs"
         >
           <Plus className="w-4 h-4" />
           <span>Create New Role</span>
         </button>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
         {roles.map((role) => (
-          <div key={role.id} className="bg-white p-6 rounded-xl border border-slate-200 shadow-xs flex flex-col h-full">
+          <div key={role.id} className="bg-white p-5 sm:p-6 rounded-xl border border-slate-200 shadow-xs flex flex-col h-full">
             <div className="flex items-start justify-between mb-4">
               <div className="p-2.5 bg-primary/10 border border-primary/20 rounded-lg text-primary">
                 <Shield className="w-5 h-5" />
@@ -230,7 +230,7 @@ export default function RoleManagement() {
                       setNewRole({ ...role });
                       setIsModalOpen(true);
                     }}
-                    className="p-2 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-primary transition-colors"
+                    className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-2 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-primary transition-colors"
                     title="Edit Role"
                     aria-label={`Edit ${role.name}`}
                   >
@@ -240,7 +240,7 @@ export default function RoleManagement() {
                 {canManageRoles && !role.isSystem && (
                   <button 
                     onClick={() => handleDeleteRole(role)}
-                    className="p-2 hover:bg-rose-50 rounded-lg text-slate-500 hover:text-rose-600 transition-colors"
+                    className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-2 hover:bg-rose-50 rounded-lg text-slate-500 hover:text-rose-600 transition-colors"
                     title="Delete Role"
                     aria-label={`Delete ${role.name}`}
                   >
@@ -277,13 +277,13 @@ export default function RoleManagement() {
 
       {isModalOpen && (
         <div
-          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="role-modal-title"
         >
-          <div className="bg-white w-full max-w-2xl rounded-xl border border-slate-200 shadow-2xl overflow-hidden my-8">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+          <div className="bg-white w-full max-w-2xl max-h-[92dvh] sm:max-h-[90vh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70 shrink-0">
               <div className="flex items-center gap-3">
                 <div className="p-2 bg-primary/10 border border-primary/20 rounded-lg text-primary">
                   <Shield className="w-5 h-5" />
@@ -295,92 +295,94 @@ export default function RoleManagement() {
               </div>
               <button 
                 onClick={() => setIsModalOpen(false)}
-                className="p-2 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
                 aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveRole} className="p-6 space-y-5">
-              {error && (
-                <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg flex items-center gap-2.5 text-sm">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <p>{error}</p>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-5">
-                <div className="space-y-1.5">
-                  <label htmlFor="role-name-input" className="text-sm font-medium text-slate-700 block">Role Name</label>
-                  <input 
-                    id="role-name-input"
-                    type="text" 
-                    required
-                    className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
-                    value={newRole.name}
-                    onChange={(e) => setNewRole({...newRole, name: e.target.value})}
-                    placeholder="e.g. Content Manager"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="role-desc-input" className="text-sm font-medium text-slate-700 block">Description</label>
-                  <textarea 
-                    id="role-desc-input"
-                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 min-h-[80px] transition-all"
-                    value={newRole.description}
-                    onChange={(e) => setNewRole({...newRole, description: e.target.value})}
-                    placeholder="Briefly describe the purpose of this role..."
-                  />
-                </div>
-
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium text-slate-700">Permissions</span>
-                    <span className="text-xs text-slate-500 tabular-nums">{newRole.permissions?.length || 0} selected</span>
+            <form onSubmit={handleSaveRole} className="flex flex-col flex-1 overflow-hidden">
+              <div className="p-4 sm:p-6 space-y-5 overflow-y-auto flex-1">
+                {error && (
+                  <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg flex items-center gap-2.5 text-sm">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <p>{error}</p>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3.5 bg-slate-50 rounded-xl border border-slate-200 max-h-64 overflow-y-auto">
-                    {PERMISSIONS.map((perm) => (
-                      <label 
-                        key={perm.id} 
-                        className={cn(
-                          "flex items-start gap-3 p-3 rounded-lg border transition-colors cursor-pointer",
-                          newRole.permissions?.includes(perm.id) 
-                            ? "bg-primary/5 border-primary/30" 
-                            : "bg-white border-slate-200 hover:border-slate-300"
-                        )}
-                      >
-                        <div className="mt-0.5">
-                          <input 
-                            type="checkbox"
-                            className="w-4 h-4 rounded border-slate-300 text-primary focus:ring-primary"
-                            checked={newRole.permissions?.includes(perm.id)}
-                            onChange={() => togglePermission(perm.id)}
-                          />
-                        </div>
-                        <div className="flex-1">
-                          <p className="text-xs font-semibold text-slate-900 leading-none">{perm.label}</p>
-                          <p className="text-[11px] text-slate-500 mt-1 leading-tight">{perm.description}</p>
-                        </div>
-                      </label>
-                    ))}
+                )}
+
+                <div className="grid grid-cols-1 gap-5">
+                  <div className="space-y-1.5">
+                    <label htmlFor="role-name-input" className="text-sm font-medium text-slate-700 block">Role Name</label>
+                    <input 
+                      id="role-name-input"
+                      type="text" 
+                      required
+                      className="w-full h-11 sm:h-10 px-3 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
+                      value={newRole.name}
+                      onChange={(e) => setNewRole({...newRole, name: e.target.value})}
+                      placeholder="e.g. Content Manager"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="role-desc-input" className="text-sm font-medium text-slate-700 block">Description</label>
+                    <textarea 
+                      id="role-desc-input"
+                      className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 min-h-[80px] transition-all"
+                      value={newRole.description}
+                      onChange={(e) => setNewRole({...newRole, description: e.target.value})}
+                      placeholder="Briefly describe the purpose of this role..."
+                    />
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-medium text-slate-700">Permissions</span>
+                      <span className="text-xs text-slate-500 tabular-nums">{newRole.permissions?.length || 0} selected</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3 sm:p-3.5 bg-slate-50 rounded-xl border border-slate-200 max-h-64 overflow-y-auto">
+                      {PERMISSIONS.map((perm) => (
+                        <label 
+                          key={perm.id} 
+                          className={cn(
+                            "flex items-start gap-3 p-3 min-h-[44px] rounded-lg border transition-colors cursor-pointer",
+                            newRole.permissions?.includes(perm.id) 
+                              ? "bg-primary/5 border-primary/30" 
+                              : "bg-white border-slate-200 hover:border-slate-300"
+                          )}
+                        >
+                          <div className="mt-0.5">
+                            <input 
+                              type="checkbox"
+                              className="w-4 h-4 rounded border-slate-300 text-primary focus:ring-primary"
+                              checked={newRole.permissions?.includes(perm.id)}
+                              onChange={() => togglePermission(perm.id)}
+                            />
+                          </div>
+                          <div className="flex-1">
+                            <p className="text-xs font-semibold text-slate-900 leading-none">{perm.label}</p>
+                            <p className="text-[11px] text-slate-500 mt-1 leading-tight">{perm.description}</p>
+                          </div>
+                        </label>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
+              <div className="flex items-center justify-end gap-3 px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50/70 pb-safe shrink-0">
                 <button 
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="h-10 px-4 text-sm font-medium text-slate-700 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg transition-colors"
+                  className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-4 text-sm font-medium text-slate-700 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg transition-colors"
                 >
                   Cancel
                 </button>
                 <button 
                   type="submit"
                   disabled={isSubmitting}
-                  className="flex items-center gap-2 h-10 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                  className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 flex items-center justify-center gap-2 h-11 sm:h-10 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
                 >
                   {isSubmitting ? (
                     <>
@@ -402,13 +404,13 @@ export default function RoleManagement() {
 
       {deleteConfirmRole && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-role-title"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-2xl overflow-hidden">
-            <div className="p-6 text-center space-y-4">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-2xl overflow-hidden pb-safe">
+            <div className="p-5 sm:p-6 text-center space-y-4">
               <div className="w-12 h-12 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-center mx-auto">
                 <Trash2 className="w-6 h-6 text-rose-600" />
               </div>
@@ -423,13 +425,13 @@ export default function RoleManagement() {
               <div className="flex gap-3 pt-2">
                 <button 
                   onClick={() => setDeleteConfirmRole(null)}
-                  className="flex-1 h-10 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button 
                   onClick={confirmDeleteRole}
-                  className="flex-1 h-10 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors"
                 >
                   Delete
                 </button>

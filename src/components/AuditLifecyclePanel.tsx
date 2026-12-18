@@ -34,6 +34,7 @@ import {
   sanitizeAuditDisplayText
 } from '../utils/auditLifecycle';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
+import { saveBlobDownload } from '../utils/mobileDownload';
 
 interface AuditLifecyclePanelProps {
   summary: LifecycleReportSummary;
@@ -123,14 +124,7 @@ export function exportLifecycleCsv(summary: LifecycleReportSummary, filenamePref
     .map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))
     .join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${filenamePrefix}_${summary.entityId}_${new Date().toISOString().split('T')[0]}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  saveBlobDownload(blob, `${filenamePrefix}_${summary.entityId}_${new Date().toISOString().split('T')[0]}.csv`, 'text/csv;charset=utf-8;');
 }
 
 export const SingleActivityDetailCard: React.FC<{ log: EnrichedAuditLog }> = ({ log }) => {
@@ -172,13 +166,13 @@ export const SingleActivityDetailCard: React.FC<{ log: EnrichedAuditLog }> = ({ 
             {log.entityId ? ` • ID: ${log.entityId}` : ''}
           </p>
         </div>
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <span className="text-xs font-mono tabular-nums text-slate-500">{formatAuditTimestamp(log.timestamp)}</span>
           <button
             type="button"
             onClick={handleDownloadActivityPdf}
             disabled={exportingSinglePdf}
-            className="inline-flex items-center gap-1.5 h-8 px-3 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-0 h-10 sm:h-8 px-3 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
           >
             {exportingSinglePdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
             <span>Final Audit Report PDF</span>
@@ -381,14 +375,14 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 max-sm:w-full">
               <button
                 type="button"
                 aria-pressed={viewMode === 'final_report'}
                 onClick={() => setViewMode('final_report')}
                 className={cn(
-                  'px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0',
+                  'max-sm:flex-1 max-sm:min-h-[40px] px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0',
                   viewMode === 'final_report'
                     ? 'bg-white text-slate-900 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -401,7 +395,7 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
                 aria-pressed={viewMode === 'lifecycle_trace'}
                 onClick={() => setViewMode('lifecycle_trace')}
                 className={cn(
-                  'px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0',
+                  'max-sm:flex-1 max-sm:min-h-[40px] px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0',
                   viewMode === 'lifecycle_trace'
                     ? 'bg-white text-slate-900 shadow-2xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -414,7 +408,7 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
               type="button"
               onClick={handleDownloadPdf}
               disabled={exportingPdf}
-              className="flex items-center gap-1.5 h-8 px-3 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 h-10 sm:h-8 px-3 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 max-sm:flex-1"
             >
               {exportingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
               <span>Final Audit Report PDF</span>
@@ -422,7 +416,7 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
             <button
               type="button"
               onClick={onExportCsv || (() => exportLifecycleCsv(summary, 'lifecycle_audit'))}
-              className="flex items-center gap-1.5 h-8 px-3 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 h-10 sm:h-8 px-3 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 max-sm:flex-1"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
@@ -432,27 +426,27 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
       </div>
 
       {viewMode === 'final_report' ? (
-        <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-6 space-y-5">
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-4 sm:p-6 space-y-5">
               <div className="space-y-1.5">
-                <h2 className="text-xl font-semibold text-sky-700 leading-snug">
+                <h2 className="text-lg sm:text-xl font-semibold text-sky-700 leading-snug break-words">
                   {cleanReportTitle}
                 </h2>
-                <div className="flex items-center justify-between text-xs text-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
                   <span className="font-medium">Final Audit Report</span>
                   <span className="font-mono tabular-nums text-slate-600">{generatedDateStr}</span>
                 </div>
               </div>
 
               <div className="bg-slate-50 border border-slate-300 rounded-lg px-4 py-3 text-xs">
-                <dl className="grid grid-cols-[120px_1fr] gap-y-2 gap-x-4">
+                <dl className="grid grid-cols-1 sm:grid-cols-[120px_1fr] gap-y-1.5 sm:gap-y-2 gap-x-4">
                   <dt className="text-slate-600 font-medium">Created:</dt>
                   <dd className="text-slate-900 font-mono tabular-nums">{createdDateStr}</dd>
 
                   <dt className="text-slate-600 font-medium">By:</dt>
-                  <dd className="text-slate-900">{initiatorLine}</dd>
+                  <dd className="text-slate-900 break-words">{initiatorLine}</dd>
 
                   <dt className="text-slate-600 font-medium">Status:</dt>
-                  <dd className="text-slate-900 font-medium">{sanitizeAuditDisplayText(summary.currentStatus)}</dd>
+                  <dd className="text-slate-900 font-medium break-words">{sanitizeAuditDisplayText(summary.currentStatus)}</dd>
                 </dl>
               </div>
 
@@ -473,8 +467,8 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
                       return (
                       <div key={`${ev.id || 'ev'}-${idx}`} className="flex items-start gap-2.5">
                         <HistoryActionIcon stage={ev.stage} action={ev.action} />
-                        <div className="space-y-0.5 text-xs min-w-0">
-                          <p className="text-slate-900 leading-snug">
+                        <div className="space-y-0.5 text-xs min-w-0 flex-1">
+                          <p className="text-slate-900 leading-snug break-words">
                             <span className="font-mono tabular-nums font-semibold text-slate-600 mr-1.5">
                               Step {String(idx + 1).padStart(2, '0')}
                             </span>
@@ -491,7 +485,7 @@ export const AuditLifecyclePanel: React.FC<AuditLifecyclePanelProps> = ({
                                 <span className="font-mono tabular-nums text-slate-700"> [{ev.actor.employeeId}]</span>
                               ) : null}
                               {ev.actor.email ? (
-                                <span className="font-mono text-slate-600"> ({ev.actor.email})</span>
+                                <span className="font-mono text-slate-600 break-all"> ({ev.actor.email})</span>
                               ) : null}
                             </span>
                           </p>

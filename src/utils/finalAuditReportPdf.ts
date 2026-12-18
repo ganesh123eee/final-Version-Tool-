@@ -7,6 +7,7 @@ import {
   sanitizeAuditDisplayText
 } from './auditLifecycle';
 import { BrandingInfo, drawPdfBrandingHeader, sanitizeReportBrandName } from './pdfBranding';
+import { savePdfDocument } from './mobileDownload';
 
 export interface AuditReportPdfRow {
   step: number;
@@ -268,7 +269,7 @@ async function renderFinalAuditReportDocument(
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   await renderFinalAuditReportIntoDoc(doc, data, branding, { startOnNewPage: false });
-  doc.save(filename);
+  savePdfDocument(doc, filename);
 }
 
 function buildAuditReportDataFromSummary(summary: LifecycleReportSummary): AuditReportPdfData {

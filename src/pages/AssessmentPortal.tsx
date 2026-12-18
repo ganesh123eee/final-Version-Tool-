@@ -22,6 +22,7 @@ import { cn, formatDateTime, formatId, formatQuestionnaireVersion } from '../lib
 import { useAuth } from '../contexts/AuthContext';
 import { BrandLogo } from '../components/BrandLogo';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
+import { startPerfTimer } from '../utils/perfMonitor';
 
 export default function AssessmentPortal() {
   const { assignmentId } = useParams();
@@ -45,10 +46,12 @@ export default function AssessmentPortal() {
   const [submissionId, setSubmissionId] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [starting, setStarting] = useState(false);
+  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
 
   const timerRef = useRef<any>(null);
   const startingRef = useRef(false);
   const submittingRef = useRef(false);
+  const allowBackNavigationRef = useRef(false);
   const isQuestionAnswered = (qId: string) => {
     const ans = answers[qId];
     if (ans === undefined || ans === null) return false;
@@ -160,9 +163,28 @@ export default function AssessmentPortal() {
     };
   }, [started, submitted]);
 
+  // Guard against accidental mobile back-swipe / browser back button during active attempt
+  useEffect(() => {
+    if (!started || submitted) return;
+    allowBackNavigationRef.current = false;
+    window.history.pushState({ portalGuard: true }, '', window.location.href);
+
+    const handlePopState = () => {
+      if (allowBackNavigationRef.current) return;
+      window.history.pushState({ portalGuard: true }, '', window.location.href);
+      setShowLeaveConfirm(true);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [started, submitted]);
+
   useEffect(() => {
     const loadData = async () => {
       if (!assignmentId) return;
+      const endPerf = startPerfTimer('page', 'AssessmentPortal', { assignmentId });
 
       try {
         // Fast targeted queries - DO NOT download entire collections!
@@ -262,7 +284,9 @@ export default function AssessmentPortal() {
       } catch (err) {
         console.error('Error loading assessment:', err);
         toast.error('Failed to load assessment data.');
+        endPerf({ error: true });
       } finally {
+        endPerf();
         setLoading(false);
       }
     };
@@ -560,7 +584,7 @@ export default function AssessmentPortal() {
               fetch('/api/send-email', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(emailData),
+                body: JSON.stringify({ ...emailData, background: true }),
               }).catch(console.error);
             }
           }
@@ -593,7 +617,7 @@ export default function AssessmentPortal() {
 
   if (authLoading || loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+      <div className="min-h-dvh flex items-center justify-center bg-slate-50">
         <div className="flex flex-col items-center gap-3">
           <div className="w-8 h-8 border-2 border-slate-200 border-t-primary rounded-full animate-spin" />
           <p className="text-sm font-medium text-slate-500">Loading assessment...</p>
@@ -604,8 +628,8 @@ export default function AssessmentPortal() {
 
   if (accessError) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
-        <div className="max-w-md w-full bg-card border border-slate-200 rounded-xl shadow-sm p-8 text-center space-y-4">
+      <div className="min-h-dvh flex items-center justify-center bg-slate-50 p-4 pt-safe pb-safe">
+        <div className="max-w-md w-full bg-card border border-slate-200 rounded-xl shadow-sm p-6 sm:p-8 text-center space-y-4">
           <div className="w-11 h-11 bg-rose-50 border border-rose-200 text-rose-600 rounded-xl flex items-center justify-center mx-auto">
             <AlertCircle className="w-5 h-5" />
           </div>
@@ -616,7 +640,7 @@ export default function AssessmentPortal() {
           <button
             type="button"
             onClick={() => navigate('/my-assessments')}
-            className="h-9 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+            className="min-h-[44px] h-10 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
           >
             Back to My Assessments
           </button>
@@ -627,7 +651,7 @@ export default function AssessmentPortal() {
 
   if (submitted) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-screen gap-6 bg-slate-50 p-4 overflow-y-auto">
+      <div className="flex flex-col items-center justify-center min-h-dvh pt-safe pb-safe gap-6 bg-slate-50 p-4 overflow-y-auto">
         <div className="p-8 bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col items-center gap-5 max-w-md w-full text-center">
           <div className="flex flex-col items-center gap-2">
             <BrandLogo area="portal" size="lg" />
@@ -687,7 +711,7 @@ export default function AssessmentPortal() {
 
   if (!started) {
     return (
-      <div className="min-h-screen bg-slate-50 py-8 sm:py-12 px-4 sm:px-6">
+      <div className="min-h-dvh pt-safe pb-safe bg-slate-50 py-6 sm:py-12 px-4 sm:px-6">
         {/* Tab Switch Warning Modal */}
         {showWarning && (
           <div
@@ -803,8 +827,226 @@ export default function AssessmentPortal() {
     );
   }
 
+  const safeQuestionIdx = Math.min(Math.max(0, currentQuestionIndex), Math.max(0, totalQuestions - 1));
+  const currentQuestion = template?.questions?.[safeQuestionIdx];
+
+  const renderQuestionInputs = (question: Question, idx: number) => (
+    <div key={question.id} className="bg-white p-4 sm:p-7 rounded-xl shadow-xs border border-slate-200 flex flex-col space-y-5">
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="w-7 h-7 rounded-lg bg-primary/10 border border-primary/15 text-primary flex items-center justify-center text-xs font-semibold tabular-nums">
+              {idx + 1}
+            </span>
+            <span className="px-2.5 py-0.5 bg-slate-100 border border-slate-200 text-slate-600 rounded-full text-[11px] font-semibold uppercase tracking-wide">
+              {question.type.replace('_', ' ')}
+            </span>
+            {!isQuestionAnswered(question.id) && (
+              <span className="px-2.5 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-full text-[11px] font-semibold flex items-center gap-1">
+                <AlertCircle className="w-3 h-3" />
+                Required
+              </span>
+            )}
+          </div>
+          <span className="text-xs font-medium text-slate-500 tabular-nums">{question.marks}% Weightage</span>
+        </div>
+        <h3 className="text-base sm:text-xl font-semibold text-slate-900 leading-snug break-words">{question.text}</h3>
+      </div>
+
+      <div className="space-y-3">
+        {question.type === 'mcq' && (
+          <div className="grid grid-cols-1 gap-2.5">
+            {question.options?.map((opt, i) => (
+              <button
+                type="button"
+                key={i}
+                aria-pressed={answers[question.id] === opt}
+                onClick={() => setAnswers({...answers, [question.id]: opt})}
+                className={cn(
+                  "min-h-[48px] flex items-center gap-3.5 p-3.5 sm:p-4 rounded-xl border text-left transition-colors group",
+                  answers[question.id] === opt 
+                    ? "border-primary bg-primary/5 ring-2 ring-primary/15" 
+                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
+                )}
+              >
+                <div className={cn(
+                  "w-7 h-7 rounded-full border flex items-center justify-center text-xs font-semibold shrink-0 transition-colors",
+                  answers[question.id] === opt
+                    ? "border-primary bg-primary text-white"
+                    : "border-slate-300 text-slate-500 group-hover:border-slate-400"
+                )}>
+                  {String.fromCharCode(65 + i)}
+                </div>
+                <span className="text-sm sm:text-base font-medium text-slate-800 break-words">{opt}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {(question.type === 'short_answer' || question.type === 'descriptive') && (
+          <div className="space-y-2">
+            <textarea
+              aria-label={`Answer for question ${idx + 1}`}
+              value={answers[question.id] || ''}
+              onChange={(e) => setAnswers({...answers, [question.id]: e.target.value})}
+              placeholder="Type your answer here..."
+              spellCheck={true}
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              autoComplete="on"
+              onCopy={(e) => {
+                e.preventDefault();
+                toast.error('Copying text is restricted during this assessment.');
+              }}
+              onCut={(e) => {
+                e.preventDefault();
+                toast.error('Cutting text is restricted during this assessment.');
+              }}
+              onPaste={(e) => {
+                e.preventDefault();
+                toast.error('Pasting text is restricted. Please type your response manually.');
+              }}
+              className="w-full p-3.5 sm:p-4 bg-white border border-slate-300 rounded-xl outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors min-h-[140px] sm:min-h-[160px] text-base sm:text-base text-slate-900 placeholder:text-slate-400"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
+              <span className="flex items-center gap-1 text-emerald-700 font-medium">
+                Sentence auto-correct &amp; spellcheck enabled
+              </span>
+              <span className="text-rose-600 font-medium">
+                Copy / Paste restricted
+              </span>
+            </div>
+          </div>
+        )}
+
+        {question.type === 'true_false' && (
+          <div className="flex gap-3">
+            {['True', 'False'].map(val => (
+              <button
+                type="button"
+                key={val}
+                aria-pressed={answers[question.id] === val}
+                onClick={() => setAnswers({...answers, [question.id]: val})}
+                className={cn(
+                  "flex-1 min-h-[48px] py-3.5 sm:py-4 rounded-xl border font-semibold text-base transition-colors",
+                  answers[question.id] === val 
+                    ? "border-primary bg-primary/5 text-primary ring-2 ring-primary/15" 
+                    : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+                )}
+              >
+                {val}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {question.type === 'file_upload' && (
+          <div className="space-y-3">
+            <label className="flex flex-col items-center justify-center w-full min-h-[140px] h-40 border-2 border-dashed border-slate-300 rounded-xl cursor-pointer bg-slate-50/50 hover:bg-slate-50 hover:border-primary/40 transition-colors group p-4 text-center">
+              <div className="flex flex-col items-center gap-2.5">
+                <div className="w-10 h-10 bg-primary/10 border border-primary/15 rounded-lg flex items-center justify-center text-primary">
+                  <FileUp className="w-5 h-5" />
+                </div>
+                <div className="text-center">
+                  <p className="text-sm font-semibold text-slate-800">Tap to upload your file</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Supported formats: PDF, DOC, DOCX (Max 1MB)</p>
+                </div>
+              </div>
+              <input 
+                type="file" 
+                accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                className="hidden" 
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    if (file.size > 1024 * 1024) {
+                      toast.error("File size exceeds 1MB limit. Please upload a smaller file.");
+                      return;
+                    }
+                    const reader = new FileReader();
+                    reader.onload = (ev) => {
+                      setAnswers({
+                        ...answers, 
+                        [question.id]: {
+                          name: file.name,
+                          type: file.type,
+                          data: ev.target?.result as string
+                        }
+                      });
+                    };
+                    reader.readAsDataURL(file);
+                  }
+                }} 
+              />
+            </label>
+            {answers[question.id] && (
+              <div className="flex items-center gap-3 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl">
+                <FileIcon className="w-5 h-5 text-emerald-600 shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-slate-900 truncate">{answers[question.id].name}</p>
+                  <p className="text-[11px] text-emerald-700 font-semibold">File Attached Successfully</p>
+                </div>
+                <button 
+                  type="button"
+                  aria-label="Remove attached file"
+                  onClick={() => {
+                    const newAnswers = { ...answers };
+                    delete newAnswers[question.id];
+                    setAnswers(newAnswers);
+                  }}
+                  className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 hover:bg-emerald-100 rounded-lg transition-colors text-emerald-700 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <div className="min-h-dvh bg-slate-50 flex flex-col">
+      {/* Accidental Leave / Back-Swipe Confirmation Modal */}
+      {showLeaveConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="leave-assessment-title"
+          className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs z-[110] flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div className="bg-card w-full sm:max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl p-5 sm:p-6 pb-safe space-y-4">
+            <div className="space-y-1.5">
+              <h2 id="leave-assessment-title" className="text-lg font-semibold text-slate-900">Leave Assessment?</h2>
+              <p className="text-sm text-slate-600">
+                Your assessment timer is still running. Leaving this page may submit or interrupt your current session.
+              </p>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowLeaveConfirm(false)}
+                className="flex-1 min-h-[44px] h-10 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 transition-colors"
+              >
+                Stay in Assessment
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  allowBackNavigationRef.current = true;
+                  setShowLeaveConfirm(false);
+                  navigate('/my-assessments');
+                }}
+                className="flex-1 min-h-[44px] h-10 bg-white border border-slate-200 text-rose-600 rounded-lg text-sm font-semibold hover:bg-rose-50 transition-colors"
+              >
+                Leave Page
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Tab Switch Warning Modal */}
       {showWarning && (
         <div
@@ -829,7 +1071,7 @@ export default function AssessmentPortal() {
             <button 
               type="button"
               onClick={() => setShowWarning(false)}
-              className="w-full h-10 bg-rose-600 text-white rounded-lg text-sm font-semibold hover:bg-rose-700 transition-colors"
+              className="w-full min-h-[44px] h-10 bg-rose-600 text-white rounded-lg text-sm font-semibold hover:bg-rose-700 transition-colors"
             >
               I Understand, Continue Test
             </button>
@@ -837,17 +1079,26 @@ export default function AssessmentPortal() {
         </div>
       )}
       {/* Assessment Header */}
-      <header className="min-h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-20">
-        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-          <BrandLogo area="portal" size="sm" />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase text-slate-400 tracking-wider shrink-0">{branding.appName}</span>
-              <span className="text-slate-300 text-xs shrink-0">/</span>
-              <h2 className="font-semibold text-slate-900 truncate max-w-[160px] sm:max-w-xs md:max-w-md text-xs sm:text-sm">{template?.name}</h2>
+      <header className="min-h-16 pt-safe bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2 sm:gap-3 sticky top-0 z-20">
+        <div className="flex items-center gap-2 sm:gap-4 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={() => setShowLeaveConfirm(true)}
+            aria-label="Leave assessment"
+            title="Leave assessment"
+            className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors shrink-0 md:hidden"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <BrandLogo area="portal" size="sm" className="hidden sm:flex shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <span className="hidden sm:inline text-[11px] font-semibold uppercase text-slate-400 tracking-wider shrink-0">{branding.appName}</span>
+              <span className="hidden sm:inline text-slate-300 text-xs shrink-0">/</span>
+              <h2 className="font-semibold text-slate-900 truncate text-xs sm:text-sm">{template?.name}</h2>
             </div>
-            <div className="flex items-center gap-2.5 mt-1">
-              <div className="w-24 sm:w-40 h-1.5 bg-slate-200 rounded-full overflow-hidden shrink-0" role="progressbar" aria-valuenow={Math.round(progress)} aria-valuemin={0} aria-valuemax={100}>
+            <div className="flex items-center gap-2 mt-1">
+              <div className="w-20 sm:w-40 h-1.5 bg-slate-200 rounded-full overflow-hidden shrink-0" role="progressbar" aria-valuenow={Math.round(progress)} aria-valuemin={0} aria-valuemax={100}>
                 <div 
                   className="h-full bg-primary transition-all duration-300" 
                   style={{ width: `${progress}%` }}
@@ -864,208 +1115,140 @@ export default function AssessmentPortal() {
         </div>
 
         <div className={cn(
-          "flex items-center gap-2 px-3.5 py-1.5 rounded-lg font-mono font-semibold text-sm border tabular-nums transition-colors ml-auto sm:ml-0",
+          "flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-1.5 rounded-lg font-mono font-semibold text-xs sm:text-sm border tabular-nums transition-colors shrink-0",
           timeLeft < 300 ? "bg-rose-50 text-rose-700 border-rose-200" : "bg-slate-50 text-slate-800 border-slate-200"
         )}>
-          <Clock className="w-4 h-4 shrink-0" />
+          <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
           <span>{formatTime(timeLeft)}</span>
         </div>
       </header>
 
-      <main className="flex-1 max-w-3xl w-full mx-auto p-4 sm:p-6 md:p-8 space-y-6">
-        {template?.questions?.map((question, idx) => (
-          <div key={question.id} className="bg-white p-5 sm:p-7 rounded-xl shadow-xs border border-slate-200 flex flex-col space-y-5">
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 flex-wrap">
-                  <span className="w-7 h-7 rounded-lg bg-primary/10 border border-primary/15 text-primary flex items-center justify-center text-xs font-semibold tabular-nums">
-                    {idx + 1}
-                  </span>
-                  <span className="px-2.5 py-0.5 bg-slate-100 border border-slate-200 text-slate-600 rounded-full text-[11px] font-semibold uppercase tracking-wide">
-                    {question.type.replace('_', ' ')}
-                  </span>
-                  {!isQuestionAnswered(question.id) && (
-                    <span className="px-2.5 py-0.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-full text-[11px] font-semibold flex items-center gap-1">
-                      <AlertCircle className="w-3 h-3" />
-                      Required
-                    </span>
-                  )}
-                </div>
-                <span className="text-xs font-medium text-slate-500 tabular-nums">{question.marks}% Weightage</span>
-              </div>
-              <h3 className="text-lg sm:text-xl font-semibold text-slate-900 leading-snug">{question.text}</h3>
+      <main className="flex-1 max-w-3xl w-full mx-auto p-3.5 sm:p-6 md:p-8 pb-28 md:pb-8 space-y-5 sm:space-y-6">
+        {/* Mobile Question-by-Question Navigator Dots (< md) */}
+        {totalQuestions > 1 && (
+          <div className="md:hidden bg-white p-3 rounded-xl border border-slate-200 shadow-xs space-y-2">
+            <div className="flex items-center justify-between text-xs text-slate-600">
+              <span className="font-semibold text-slate-800 tabular-nums">
+                Question {safeQuestionIdx + 1} of {totalQuestions}
+              </span>
+              <span className="text-[11px] text-slate-500">Tap a number to jump</span>
             </div>
-
-            <div className="space-y-3">
-              {question.type === 'mcq' && (
-                <div className="grid grid-cols-1 gap-2.5">
-                  {question.options?.map((opt, i) => (
-                    <button
-                      type="button"
-                      key={i}
-                      aria-pressed={answers[question.id] === opt}
-                      onClick={() => setAnswers({...answers, [question.id]: opt})}
-                      className={cn(
-                        "flex items-center gap-3.5 p-4 rounded-xl border text-left transition-colors group",
-                        answers[question.id] === opt 
-                          ? "border-primary bg-primary/5 ring-2 ring-primary/15" 
-                          : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70"
-                      )}
-                    >
-                      <div className={cn(
-                        "w-7 h-7 rounded-full border flex items-center justify-center text-xs font-semibold shrink-0 transition-colors",
-                        answers[question.id] === opt
-                          ? "border-primary bg-primary text-white"
-                          : "border-slate-300 text-slate-500 group-hover:border-slate-400"
-                      )}>
-                        {String.fromCharCode(65 + i)}
-                      </div>
-                      <span className="text-sm sm:text-base font-medium text-slate-800">{opt}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {(question.type === 'short_answer' || question.type === 'descriptive') && (
-                <div className="space-y-2">
-                  <textarea
-                    aria-label={`Answer for question ${idx + 1}`}
-                    value={answers[question.id] || ''}
-                    onChange={(e) => setAnswers({...answers, [question.id]: e.target.value})}
-                    placeholder="Type your answer here..."
-                    spellCheck={true}
-                    autoCorrect="on"
-                    autoCapitalize="sentences"
-                    autoComplete="on"
-                    onCopy={(e) => {
-                      e.preventDefault();
-                      toast.error('Copying text is restricted during this assessment.');
-                    }}
-                    onCut={(e) => {
-                      e.preventDefault();
-                      toast.error('Cutting text is restricted during this assessment.');
-                    }}
-                    onPaste={(e) => {
-                      e.preventDefault();
-                      toast.error('Pasting text is restricted. Please type your response manually.');
-                    }}
-                    className="w-full p-4 bg-white border border-slate-300 rounded-xl outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors min-h-[160px] text-sm sm:text-base text-slate-900 placeholder:text-slate-400"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
-                    <span className="flex items-center gap-1 text-emerald-700 font-medium">
-                      Sentence auto-correct &amp; spellcheck enabled
-                    </span>
-                    <span className="text-rose-600 font-medium">
-                      Copy / Paste restricted
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {question.type === 'true_false' && (
-                <div className="flex gap-3">
-                  {['True', 'False'].map(val => (
-                    <button
-                      type="button"
-                      key={val}
-                      aria-pressed={answers[question.id] === val}
-                      onClick={() => setAnswers({...answers, [question.id]: val})}
-                      className={cn(
-                        "flex-1 py-4 rounded-xl border font-semibold text-base transition-colors",
-                        answers[question.id] === val 
-                          ? "border-primary bg-primary/5 text-primary ring-2 ring-primary/15" 
-                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
-                      )}
-                    >
-                      {val}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {question.type === 'file_upload' && (
-                <div className="space-y-3">
-                  <label className="flex flex-col items-center justify-center w-full h-40 border-2 border-dashed border-slate-300 rounded-xl cursor-pointer bg-slate-50/50 hover:bg-slate-50 hover:border-primary/40 transition-colors group">
-                    <div className="flex flex-col items-center gap-2.5">
-                      <div className="w-10 h-10 bg-primary/10 border border-primary/15 rounded-lg flex items-center justify-center text-primary">
-                        <FileUp className="w-5 h-5" />
-                      </div>
-                      <div className="text-center">
-                        <p className="text-sm font-semibold text-slate-800">Click to upload your file</p>
-                        <p className="text-xs text-slate-500 mt-0.5">Supported formats: PDF, DOC, DOCX (Max 1MB)</p>
-                      </div>
-                    </div>
-                    <input 
-                      type="file" 
-                      accept=".pdf,.doc,.docx"
-                      className="hidden" 
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          if (file.size > 1024 * 1024) {
-                            toast.error("File size exceeds 1MB limit. Please upload a smaller file.");
-                            return;
-                          }
-                          const reader = new FileReader();
-                          reader.onload = (ev) => {
-                            setAnswers({
-                              ...answers, 
-                              [question.id]: {
-                                name: file.name,
-                                type: file.type,
-                                data: ev.target?.result as string
-                              }
-                            });
-                          };
-                          reader.readAsDataURL(file);
-                        }
-                      }} 
-                    />
-                  </label>
-                  {answers[question.id] && (
-                    <div className="flex items-center gap-3 p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl">
-                      <FileIcon className="w-5 h-5 text-emerald-600 shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">{answers[question.id].name}</p>
-                        <p className="text-[11px] text-emerald-700 font-semibold">File Attached Successfully</p>
-                      </div>
-                      <button 
-                        type="button"
-                        aria-label="Remove attached file"
-                        onClick={() => {
-                          const newAnswers = { ...answers };
-                          delete newAnswers[question.id];
-                          setAnswers(newAnswers);
-                        }}
-                        className="p-1.5 hover:bg-emerald-100 rounded-lg transition-colors text-emerald-700"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 touch-scroll">
+              {template?.questions?.map((q, idx) => {
+                const answered = isQuestionAnswered(q.id);
+                const isCurrent = idx === safeQuestionIdx;
+                return (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => setCurrentQuestionIndex(idx)}
+                    aria-label={`Go to question ${idx + 1}`}
+                    aria-current={isCurrent ? 'step' : undefined}
+                    className={cn(
+                      "min-w-[36px] h-9 px-2 rounded-lg text-xs font-semibold tabular-nums border transition-colors shrink-0",
+                      isCurrent
+                        ? "bg-primary text-primary-foreground border-primary"
+                        : answered
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-slate-50 text-slate-600 border-slate-200"
+                    )}
+                  >
+                    {idx + 1}
+                  </button>
+                );
+              })}
             </div>
           </div>
-        ))}
+        )}
 
-        <div className="flex items-center justify-center py-4 sm:py-8">
-          <button
-            type="button"
-            onClick={() => handleSubmit(false)}
-            disabled={submitting}
-            className={cn(
-              "flex items-center justify-center gap-2 w-full sm:w-auto px-8 h-11 rounded-lg font-semibold shadow-xs transition-colors disabled:opacity-50 text-sm",
-              answeredCount < totalQuestions 
-                ? "bg-slate-300 text-slate-700 cursor-not-allowed" 
-                : "bg-emerald-600 text-white hover:bg-emerald-700"
-            )}
-          >
-            {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-            <span>{answeredCount < totalQuestions ? `Answer All Questions (${answeredCount}/${totalQuestions})` : 'Submit Assessment'}</span>
-          </button>
+        {/* Mobile Single-Question Card (< md) */}
+        {currentQuestion && (
+          <div className="md:hidden">
+            {renderQuestionInputs(currentQuestion, safeQuestionIdx)}
+          </div>
+        )}
+
+        {/* Desktop & Tablet Landscape Full Question List (>= md) */}
+        <div className="hidden md:block space-y-6">
+          {template?.questions?.map((question, idx) => renderQuestionInputs(question, idx))}
+          <div className="flex items-center justify-center py-4 sm:py-8">
+            <button
+              type="button"
+              onClick={() => handleSubmit(false)}
+              disabled={submitting}
+              className={cn(
+                "flex items-center justify-center gap-2 w-full sm:w-auto px-8 h-11 rounded-lg font-semibold shadow-xs transition-colors disabled:opacity-50 text-sm",
+                answeredCount < totalQuestions 
+                  ? "bg-slate-300 text-slate-700 cursor-not-allowed" 
+                  : "bg-emerald-600 text-white hover:bg-emerald-700"
+              )}
+            >
+              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              <span>{answeredCount < totalQuestions ? `Answer All Questions (${answeredCount}/${totalQuestions})` : 'Submit Assessment'}</span>
+            </button>
+          </div>
         </div>
       </main>
+
+      {/* Mobile Sticky Bottom Bar (< md) */}
+      <div className="md:hidden fixed inset-x-0 bottom-0 z-30 bg-white/95 backdrop-blur-xs border-t border-slate-200 px-3.5 py-2.5 pb-safe">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={safeQuestionIdx === 0}
+            onClick={() => {
+              setCurrentQuestionIndex((i) => Math.max(0, i - 1));
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            className="min-h-[44px] px-3.5 bg-white border border-slate-200 rounded-lg text-sm font-medium text-slate-700 disabled:opacity-40 inline-flex items-center justify-center gap-1 shrink-0"
+          >
+            <ChevronLeft className="w-4 h-4" />
+            <span>Prev</span>
+          </button>
+
+          {safeQuestionIdx < totalQuestions - 1 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentQuestionIndex((i) => Math.min(totalQuestions - 1, i + 1));
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className="flex-1 min-h-[44px] px-4 bg-primary text-primary-foreground rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <span>Next Question</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+              {answeredCount === totalQuestions && (
+                <button
+                  type="button"
+                  onClick={() => handleSubmit(false)}
+                  disabled={submitting}
+                  className="min-h-[44px] px-3.5 bg-emerald-600 text-white rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1 shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Submit</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => handleSubmit(false)}
+              disabled={submitting}
+              className={cn(
+                "flex-1 min-h-[44px] px-4 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50",
+                answeredCount < totalQuestions
+                  ? "bg-slate-200 text-slate-700"
+                  : "bg-emerald-600 text-white hover:bg-emerald-700"
+              )}
+            >
+              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              <span>{answeredCount < totalQuestions ? `Answer All (${answeredCount}/${totalQuestions})` : 'Submit Assessment'}</span>
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

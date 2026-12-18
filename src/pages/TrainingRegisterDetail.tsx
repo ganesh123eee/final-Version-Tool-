@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, Suspense, lazy } from 'react';
 import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { 
   ArrowLeft, 
@@ -49,10 +49,21 @@ import {
   cn
 } from '../lib/utils';
 import { trainingRegisterService, DEFAULT_TEMPLATE_CONFIG } from '../services/trainingRegisterService';
-import { SignaturePadModal } from '../components/SignaturePadModal';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
-import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
 import { buildTrainingRegisterLifecycle } from '../utils/auditLifecycle';
+import { startPerfTimer } from '../utils/perfMonitor';
+import {
+  getCachedAuditLifecycleSummary,
+  invalidateAuditLifecycleCache,
+  setCachedAuditLifecycleSummary
+} from '../utils/auditReportCache';
+
+const LazySignaturePadModal = lazy(() =>
+  import('../components/SignaturePadModal').then((m) => ({ default: m.SignaturePadModal }))
+);
+const LazyAuditLifecyclePanel = lazy(() =>
+  import('../components/AuditLifecyclePanel').then((m) => ({ default: m.AuditLifecyclePanel }))
+);
 
 const isSafeHttpUrl = (url?: string): boolean => {
   if (!url) return false;
@@ -158,17 +169,21 @@ export default function TrainingRegisterDetail() {
   const docConfirmingRef = useRef(false);
   const deletingRef = useRef(false);
 
-  // Realtime subscription to templates so future created templates appear automatically
+  // Sync templates list via SWR cache events without opening an onSnapshot listener
   useEffect(() => {
-    const unsub = firestoreService.subscribeToCollection<Template>(
-      'templates',
-      [],
-      (data) => {
-        setTemplates(data || []);
+    const refreshTemplates = (e: Event) => {
+      const path = (e as CustomEvent)?.detail?.path;
+      if (path === 'templates') {
+        firestoreService.getCollection<Template>('templates').then((data) => {
+          setTemplates(data || []);
+        }).catch(() => {});
       }
-    );
+    };
+    window.addEventListener('assesspro:cache-updated', refreshTemplates);
+    window.addEventListener('assesspro:cache-invalidated', refreshTemplates);
     return () => {
-      unsub();
+      window.removeEventListener('assesspro:cache-updated', refreshTemplates);
+      window.removeEventListener('assesspro:cache-invalidated', refreshTemplates);
     };
   }, []);
 
@@ -222,11 +237,13 @@ export default function TrainingRegisterDetail() {
   const [showCustomModeInput, setShowCustomModeInput] = useState(false);
   const [customModeValue, setCustomModeValue] = useState('');
 
-  // Load register-specific audit trail
-  const loadRegisterAuditLogs = async (registerId: string) => {
+  // Load register-specific audit trail via indexed entity query
+  const loadRegisterAuditLogs = async (registerId: string, options?: { forceRefresh?: boolean }) => {
     if (!registerId) return;
     try {
-      const logs = await firestoreService.getCollection<AuditLog>('auditLogs');
+      const logs = await firestoreService.getAuditLogsForEntity<AuditLog>(registerId, {
+        forceRefresh: options?.forceRefresh
+      });
       const matched = logs
         .filter((l) => l.entityId === registerId || l.details?.id === registerId || l.details?.registerId === registerId)
         .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -238,24 +255,33 @@ export default function TrainingRegisterDetail() {
 
   // Initial load
   useEffect(() => {
+    let active = true;
     const init = async () => {
+      const endPerf = startPerfTimer('page', 'TrainingRegisterDetail', { id: id || 'new' });
       try {
         if (isNew && !canManageRegister) {
           setAccessDenied(true);
           setLoading(false);
+          endPerf({ accessDenied: true });
           return;
         }
 
-        const [loadedConfig, allUsers] = await Promise.all([
+        const [loadedConfig, allUsers, loadedTemplates, doc] = await Promise.all([
           trainingRegisterService.getTemplateConfig(),
-          firestoreService.getCollection<UserType>('users')
+          firestoreService.getCollection<UserType>('users'),
+          firestoreService.getCollection<Template>('templates'),
+          !isNew && id
+            ? firestoreService.getDocument<TrainingRegister>('training_registers', id)
+            : Promise.resolve(null)
         ]);
+        if (!active) return;
+
         setTemplateConfig(loadedConfig);
         setAllUsersForAudit(allUsers);
         setUsers(allUsers.filter((u) => u.status === 'active'));
+        setTemplates(loadedTemplates || []);
 
         if (!isNew && id) {
-          const doc = await firestoreService.getDocument<TrainingRegister>('training_registers', id);
           if (doc) {
             const normalizedDate = formatDate(doc.date);
             const normalizedDoc: TrainingRegister = {
@@ -273,73 +299,88 @@ export default function TrainingRegisterDetail() {
             if (!canManageRegister && !isDocTrainer && !isDocAttendee) {
               setAccessDenied(true);
               setLoading(false);
+              endPerf({ accessDenied: true });
               return;
             }
 
-            // Record proof that trainer/attendee opened the Training Register on screen before signing
-            let registerToUse = normalizedDoc;
-            if (currentUser && normalizedDoc.workflowStatus !== 'draft' && (isDocTrainer || isDocAttendee)) {
-              const openKey = `${normalizedDoc.id}:${currentUser.uid}`;
-              const existingOpened = Array.isArray(normalizedDoc.openedBy) ? normalizedDoc.openedBy : [];
-              const alreadyRecorded = existingOpened.some(
-                (o) =>
-                  (o.uid && o.uid === currentUser.uid) ||
-                  (o.email && currentUser.email && o.email.toLowerCase().trim() === currentUser.email.toLowerCase().trim())
-              );
-
-              if (!alreadyRecorded && !recordedOpenKeysRef.current.has(openKey)) {
-                recordedOpenKeysRef.current.add(openKey);
-                const openRecord: TrainingRegisterOpenRecord = {
-                  uid: currentUser.uid,
-                  ...(currentUser.employeeId ? { employeeId: currentUser.employeeId } : {}),
-                  name: currentUser.displayName || currentUser.email || 'Participant',
-                  ...(currentUser.email ? { email: currentUser.email } : {}),
-                  role: isDocTrainer ? 'trainer' : 'trainee',
-                  openedAt: new Date().toISOString()
-                };
-                const nextOpenedBy = [...existingOpened, openRecord];
-                try {
-                  await firestoreService.updateDocument('training_registers', normalizedDoc.id, {
-                    openedBy: nextOpenedBy
-                  });
-                  registerToUse = { ...normalizedDoc, openedBy: nextOpenedBy };
-                  await firestoreService.logActivity(
-                    'Opened Training Register',
-                    'Training Registers',
-                    {
-                      id: normalizedDoc.id,
-                      registerId: normalizedDoc.id,
-                      title: normalizedDoc.trainingTitle,
-                      role: isDocTrainer ? 'Trainer' : 'Attendee',
-                      openedAt: openRecord.openedAt
-                    },
-                    currentUser.uid,
-                    currentUser.email,
-                    {
-                      entityType: 'training_register',
-                      entityId: normalizedDoc.id,
-                      entityTitle: normalizedDoc.trainingTitle || 'Training Register',
-                      when: 'When the Trainer or Attendee opened the Training Register on screen prior to signing',
-                      why: 'Mandatory access control check verifying the signer opened and reviewed the Training Register before signing',
-                      idempotencyKey: `opened_training_register:${normalizedDoc.id}:${currentUser.uid}`
-                    }
-                  );
-                } catch (openErr) {
-                  recordedOpenKeysRef.current.delete(openKey);
-                  console.error('Failed to record register open event:', openErr);
-                }
-              }
-            }
-
-            setFormData(registerToUse);
-            setInitialRegister(registerToUse);
+            setFormData(normalizedDoc);
+            setInitialRegister(normalizedDoc);
             if (doc.trainerName && !allUsers.some((u) => u.uid === doc.trainerId)) {
               setIsCustomTrainer(true);
             }
-            await loadRegisterAuditLogs(doc.id || id);
+            // Render register UI immediately; run open-tracking & audit trail fetch in background
+            setLoading(false);
+            endPerf({ registerId: normalizedDoc.id, attendees: normalizedDoc.attendees?.length || 0 });
+
+            void (async () => {
+              let recordedNewOpen = false;
+              if (currentUser && normalizedDoc.workflowStatus !== 'draft' && (isDocTrainer || isDocAttendee)) {
+                const openKey = `${normalizedDoc.id}:${currentUser.uid}`;
+                const existingOpened = Array.isArray(normalizedDoc.openedBy) ? normalizedDoc.openedBy : [];
+                const alreadyRecorded = existingOpened.some(
+                  (o) =>
+                    (o.uid && o.uid === currentUser.uid) ||
+                    (o.email && currentUser.email && o.email.toLowerCase().trim() === currentUser.email.toLowerCase().trim())
+                );
+
+                if (!alreadyRecorded && !recordedOpenKeysRef.current.has(openKey)) {
+                  recordedOpenKeysRef.current.add(openKey);
+                  const openRecord: TrainingRegisterOpenRecord = {
+                    uid: currentUser.uid,
+                    ...(currentUser.employeeId ? { employeeId: currentUser.employeeId } : {}),
+                    name: currentUser.displayName || currentUser.email || 'Participant',
+                    ...(currentUser.email ? { email: currentUser.email } : {}),
+                    role: isDocTrainer ? 'trainer' : 'trainee',
+                    openedAt: new Date().toISOString()
+                  };
+                  const nextOpenedBy = [...existingOpened, openRecord];
+                  try {
+                    await Promise.all([
+                      firestoreService.updateDocument('training_registers', normalizedDoc.id, {
+                        openedBy: nextOpenedBy
+                      }),
+                      firestoreService.logActivity(
+                        'Opened Training Register',
+                        'Training Registers',
+                        {
+                          id: normalizedDoc.id,
+                          registerId: normalizedDoc.id,
+                          title: normalizedDoc.trainingTitle,
+                          role: isDocTrainer ? 'Trainer' : 'Attendee',
+                          openedAt: openRecord.openedAt
+                        },
+                        currentUser.uid,
+                        currentUser.email,
+                        {
+                          entityType: 'training_register',
+                          entityId: normalizedDoc.id,
+                          entityTitle: normalizedDoc.trainingTitle || 'Training Register',
+                          when: 'When the Trainer or Attendee opened the Training Register on screen prior to signing',
+                          why: 'Mandatory access control check verifying the signer opened and reviewed the Training Register before signing',
+                          idempotencyKey: `opened_training_register:${normalizedDoc.id}:${currentUser.uid}`
+                        }
+                      )
+                    ]);
+                    recordedNewOpen = true;
+                    invalidateAuditLifecycleCache(normalizedDoc.id);
+                    if (active) {
+                      setFormData((prev) => ({ ...prev, openedBy: nextOpenedBy }));
+                      setInitialRegister((prev) => (prev ? { ...prev, openedBy: nextOpenedBy } : prev));
+                    }
+                  } catch (openErr) {
+                    recordedOpenKeysRef.current.delete(openKey);
+                    console.error('Failed to record register open event:', openErr);
+                  }
+                }
+              }
+              if (active) {
+                await loadRegisterAuditLogs(doc.id || id, { forceRefresh: recordedNewOpen });
+              }
+            })();
           } else {
             toast.error('Training Register not found');
             navigate('/training-registers');
+            endPerf({ notFound: true });
           }
         } else {
           // Initialize 10 rows initially as requested!
@@ -362,16 +403,21 @@ export default function TrainingRegisterDetail() {
             requireDocumentReview: false,
             attendees: initialAttendees
           }));
+          endPerf({ isNew: true });
         }
       } catch (err) {
         console.error('Failed to initialize training register:', err);
         toast.error('Failed to load training register');
+        endPerf({ error: true });
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
 
     init();
+    return () => {
+      active = false;
+    };
   }, [id, isNew, navigate, canManageRegister, currentUser?.uid]);
 
   // Add attendee row (no limit, one by one)
@@ -718,7 +764,8 @@ export default function TrainingRegisterDetail() {
       const updatedRegister = { ...formData, ...payload, id: docId } as TrainingRegister;
       setFormData(updatedRegister);
       setInitialRegister(updatedRegister);
-      await loadRegisterAuditLogs(docId);
+      invalidateAuditLifecycleCache(docId);
+      await loadRegisterAuditLogs(docId, { forceRefresh: true });
 
       // If workflow was initiated, notify Attendee #1 (service resolves UID + email from users collection)
       if (shouldLaunchWorkflow && preparedAttendees[0]) {
@@ -970,7 +1017,8 @@ export default function TrainingRegisterDetail() {
             idempotencyKey: `tr_doc_review:${nextRegister.id}:${currentUser.uid}`
           }
         );
-        await loadRegisterAuditLogs(nextRegister.id);
+        invalidateAuditLifecycleCache(nextRegister.id);
+        await loadRegisterAuditLogs(nextRegister.id, { forceRefresh: true });
       }
       setDocReviewModalOpen(false);
       toast.success('Document review confirmed. Digital signature is now unlocked.');
@@ -1088,7 +1136,8 @@ export default function TrainingRegisterDetail() {
         notificationTypes: ['training_register_trainer_sign'],
         resolvedBy: currentUser?.uid
       });
-      await loadRegisterAuditLogs(updatedRegister.id);
+      invalidateAuditLifecycleCache(updatedRegister.id);
+      await loadRegisterAuditLogs(updatedRegister.id, { forceRefresh: true });
 
       toast.success('Trainer signature saved! Training Register is now COMPLETED.');
 
@@ -1253,7 +1302,8 @@ export default function TrainingRegisterDetail() {
       notificationTypes: ['training_register_attendee_sign'],
       resolvedBy: currentUser?.uid
     });
-    await loadRegisterAuditLogs(updatedRegister.id);
+    invalidateAuditLifecycleCache(updatedRegister.id);
+    await loadRegisterAuditLogs(updatedRegister.id, { forceRefresh: true });
 
     // Send notification & email to next attendee or to trainer (non-blocking if SMTP has issues)
     try {
@@ -1302,7 +1352,8 @@ export default function TrainingRegisterDetail() {
             why: 'Export official Training Register compliance PDF for audit or archival'
           }
         );
-        await loadRegisterAuditLogs(formData.id);
+        invalidateAuditLifecycleCache(formData.id);
+        await loadRegisterAuditLogs(formData.id, { forceRefresh: true });
       }
       toast.success('Training Register PDF downloaded');
     } catch (err) {
@@ -1313,16 +1364,34 @@ export default function TrainingRegisterDetail() {
     }
   };
 
+  const registerLifecycleSummary = useMemo(() => {
+    if (isNew || !formData.id) return null;
+    const cacheKey = `training_register:${formData.id}`;
+    const versionKey = `${formData.updatedAt || ''}:${formData.workflowStatus}:${registerAuditLogs.length}`;
+    const cached = getCachedAuditLifecycleSummary(cacheKey, versionKey);
+    if (cached) return cached;
+    const built = buildTrainingRegisterLifecycle({
+      register: formData,
+      users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
+      logs: registerAuditLogs,
+      templateConfig
+    });
+    setCachedAuditLifecycleSummary(cacheKey, versionKey, built, formData.workflowStatus === 'completed');
+    return built;
+  }, [isNew, formData, allUsersForAudit, users, registerAuditLogs, templateConfig]);
+
   const handleDownloadAuditPdf = async () => {
     if (!formData.id) return;
     setExportingAuditPdf(true);
     try {
-      const summary = buildTrainingRegisterLifecycle({
-        register: formData,
-        users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
-        logs: registerAuditLogs,
-        templateConfig
-      });
+      const summary =
+        registerLifecycleSummary ||
+        buildTrainingRegisterLifecycle({
+          register: formData,
+          users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
+          logs: registerAuditLogs,
+          templateConfig
+        });
       const { generateFinalAuditReportPdf } = await import('../utils/finalAuditReportPdf');
       await generateFinalAuditReportPdf(summary, branding);
       toast.success('Final Audit Report PDF downloaded');
@@ -1341,12 +1410,14 @@ export default function TrainingRegisterDetail() {
     }
     setDownloadingCombined(true);
     try {
-      const lifecycleSummary = buildTrainingRegisterLifecycle({
-        register: formData,
-        users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
-        logs: registerAuditLogs,
-        templateConfig
-      });
+      const lifecycleSummary =
+        registerLifecycleSummary ||
+        buildTrainingRegisterLifecycle({
+          register: formData,
+          users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
+          logs: registerAuditLogs,
+          templateConfig
+        });
       await trainingRegisterService.generateTrainingRegisterPDF(formData, branding, {
         lifecycleSummary
       });
@@ -1364,7 +1435,8 @@ export default function TrainingRegisterDetail() {
             why: 'Export official Training Register PDF combined with Final Audit Report for compliance archival'
           }
         );
-        await loadRegisterAuditLogs(formData.id);
+        invalidateAuditLifecycleCache(formData.id);
+        await loadRegisterAuditLogs(formData.id, { forceRefresh: true });
       }
       toast.success('Document with Final Audit Report PDF downloaded');
     } catch (err) {
@@ -1459,24 +1531,24 @@ export default function TrainingRegisterDetail() {
   return (
     <div className="max-w-5xl mx-auto space-y-6 pb-16">
       {/* Top action navigation */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
           <Link
             to="/training-registers"
-            className="h-9 w-9 flex items-center justify-center border border-slate-200 bg-white rounded-lg hover:bg-slate-50 transition-colors text-slate-500 hover:text-slate-900 shadow-2xs"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:h-9 sm:w-9 flex items-center justify-center border border-slate-200 bg-white rounded-lg hover:bg-slate-50 transition-colors text-slate-500 hover:text-slate-900 shadow-2xs shrink-0"
             title="Back to Registers List"
             aria-label="Back to Registers List"
           >
             <ArrowLeft className="w-4 h-4" />
           </Link>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 break-words">
                 {isNew ? 'New Training Register' : formData.trainingTitle || 'Training Register'}
               </h1>
               <span
                 className={cn(
-                  'px-2.5 py-0.5 rounded-full text-xs font-medium capitalize border',
+                  'px-2.5 py-0.5 rounded-full text-xs font-medium capitalize border shrink-0',
                   formData.workflowStatus === 'completed'
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : formData.workflowStatus === 'in_progress'
@@ -1489,21 +1561,21 @@ export default function TrainingRegisterDetail() {
                 {formData.workflowStatus.replace('_', ' ')}
               </span>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+            <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums break-words">
               Ref: {formData.templateDocCode} {formData.templateVersion} | Effective: {formData.templateEffectiveDate}
             </p>
           </div>
         </div>
 
         {/* Action buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
           {formData.workflowStatus === 'draft' && canEditRegister && (
             <>
               <button
                 type="button"
                 disabled={saving}
                 onClick={() => handleSave(false)}
-                className="flex items-center gap-2 h-9 px-3.5 border border-slate-200 bg-white rounded-lg hover:bg-slate-50 text-slate-700 text-sm font-medium transition-colors shadow-2xs disabled:opacity-60"
+                className="flex-1 sm:flex-initial flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 border border-slate-200 bg-white rounded-lg hover:bg-slate-50 text-slate-700 text-sm font-medium transition-colors shadow-2xs disabled:opacity-60"
               >
                 <Save className="w-4 h-4" /> Save Draft
               </button>
@@ -1511,7 +1583,7 @@ export default function TrainingRegisterDetail() {
                 type="button"
                 disabled={saving}
                 onClick={() => handleSave(true)}
-                className="flex items-center gap-2 h-9 px-4 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 text-sm font-medium transition-colors shadow-xs disabled:opacity-60"
+                className="flex-1 sm:flex-initial flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 text-sm font-medium transition-colors shadow-xs disabled:opacity-60"
               >
                 <Send className="w-4 h-4" /> Start Signing Workflow
               </button>
@@ -1523,7 +1595,7 @@ export default function TrainingRegisterDetail() {
               type="button"
               disabled={saving}
               onClick={() => handleSave(false)}
-              className="flex items-center gap-1.5 h-9 px-3.5 border border-slate-200 bg-white rounded-lg hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors shadow-2xs disabled:opacity-60"
+              className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 border border-slate-200 bg-white rounded-lg hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors shadow-2xs disabled:opacity-60"
             >
               <Save className="w-3.5 h-3.5" /> Save Changes
             </button>
@@ -1535,7 +1607,7 @@ export default function TrainingRegisterDetail() {
               type="button"
               disabled={saving || downloading || isDeleting}
               onClick={() => setShowDeleteModal(true)}
-              className="flex items-center gap-1.5 h-9 px-3 border border-rose-200 bg-white rounded-lg hover:bg-rose-50 text-rose-600 text-xs font-semibold transition-colors disabled:opacity-60"
+              className="flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 sm:h-9 px-3 border border-rose-200 bg-white rounded-lg hover:bg-rose-50 text-rose-600 text-xs font-semibold transition-colors disabled:opacity-60"
               title="Delete Register"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -1555,7 +1627,7 @@ export default function TrainingRegisterDetail() {
           <button
             type="button"
             onClick={() => setRegisterOpenedBanner(null)}
-            className="text-indigo-700 hover:text-indigo-950 p-1 rounded-md hover:bg-indigo-100/60"
+            className="text-indigo-700 hover:text-indigo-950 min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 sm:p-1 flex items-center justify-center rounded-md hover:bg-indigo-100/60 shrink-0"
             title="Dismiss"
             aria-label="Dismiss banner"
           >
@@ -1566,9 +1638,9 @@ export default function TrainingRegisterDetail() {
 
       {/* Workflow Status Banner */}
       {formData.workflowStatus === 'in_progress' && (
-        <div className="bg-blue-50 border border-blue-200 text-blue-900 p-4 rounded-xl flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <Clock className="w-5 h-5 text-blue-600 shrink-0" />
+        <div className="bg-blue-50 border border-blue-200 text-blue-900 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-start sm:items-center gap-3">
+            <Clock className="w-5 h-5 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
             <div className="text-xs">
               <p className="font-semibold text-sm text-blue-950">
                 Sequential Signing In Progress: Currently Awaiting Attendee #{formData.currentSignerIndex + 1}
@@ -1593,7 +1665,7 @@ export default function TrainingRegisterDetail() {
                   formData.attendees[formData.currentSignerIndex]?.traineeName || currentUser?.displayName || ''
                 )
               }
-              className="h-9 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors"
             >
               Sign Now (Your Turn)
             </button>
@@ -1602,9 +1674,9 @@ export default function TrainingRegisterDetail() {
       )}
 
       {formData.workflowStatus === 'awaiting_trainer' && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 p-4 rounded-xl flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <UserCheck className="w-5 h-5 text-amber-600 shrink-0" />
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+          <div className="flex items-start sm:items-center gap-3">
+            <UserCheck className="w-5 h-5 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             <div className="text-xs">
               <p className="font-semibold text-sm text-amber-950">
                 All Attendees Signed! Awaiting Trainer Signature.
@@ -1619,7 +1691,7 @@ export default function TrainingRegisterDetail() {
               type="button"
               disabled={saving || signatureModalOpen}
               onClick={() => openSignatureModal('trainer', undefined, formData.trainerName)}
-              className="h-9 px-4 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors"
             >
               Sign as Trainer
             </button>
@@ -1628,9 +1700,9 @@ export default function TrainingRegisterDetail() {
       )}
 
       {formData.workflowStatus === 'completed' && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-4 rounded-xl flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-4 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-3">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
             <div className="text-xs">
               <p className="font-semibold text-sm text-emerald-950">
                 Training Register Fully Completed &amp; Verified
@@ -1642,13 +1714,13 @@ export default function TrainingRegisterDetail() {
             </div>
           </div>
           {canDownloadRegister && (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0 w-full lg:w-auto">
               {!isNew && formData.id && (
                 <button
                   type="button"
                   disabled={exportingAuditPdf}
                   onClick={handleDownloadAuditPdf}
-                  className="h-9 px-3.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center gap-1.5 disabled:opacity-60 shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60 shrink-0"
                 >
                   {exportingAuditPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <History className="w-3.5 h-3.5" />}
                   <span>Final Audit Report PDF</span>
@@ -1658,7 +1730,7 @@ export default function TrainingRegisterDetail() {
                 type="button"
                 disabled={downloading}
                 onClick={handleDownloadPDF}
-                className="h-9 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center gap-1.5 disabled:opacity-60 shrink-0"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60 shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download Verified PDF</span>
@@ -1668,7 +1740,7 @@ export default function TrainingRegisterDetail() {
                   type="button"
                   disabled={downloadingCombined}
                   onClick={handleDownloadDocumentWithAuditPDF}
-                  className="h-9 px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center gap-1.5 disabled:opacity-60 shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg whitespace-nowrap shadow-2xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-60 shrink-0"
                 >
                   {downloadingCombined ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
                   <span>Download Document with Final Audit Report</span>
@@ -1680,7 +1752,7 @@ export default function TrainingRegisterDetail() {
       )}
 
       {/* THE PAPER SHEET CONTAINER (EXACT MATCH OF IMAGE REFERENCE) */}
-      <div className="bg-white border border-slate-300 rounded-xl shadow-md p-8 sm:p-10 space-y-8 print:p-0 print:border-none">
+      <div className="bg-white border border-slate-300 rounded-xl shadow-md p-4 sm:p-8 md:p-10 space-y-6 sm:space-y-8 print:p-0 print:border-none">
         {/* DOCUMENT HEADER */}
         <div className="flex items-start justify-between border-b border-slate-200 pb-4">
           {/* Company Logo and Company Name top left corner */}
@@ -2279,8 +2351,148 @@ export default function TrainingRegisterDetail() {
             </h3>
           </div>
 
-          {/* Attendees Table */}
-          <div className="border-2 border-slate-800 rounded-lg overflow-x-auto bg-white">
+          {/* Mobile Stacked Attendee Cards (< md) */}
+          <div className="md:hidden space-y-3">
+            {formData.attendees.map((attendee, index) => {
+              const isOwnSignature = matchesAttendeeUser(attendee, currentUser);
+              const matchedSelectUser = users.find((u) => matchesAttendeeUser(attendee, u));
+              const isEligibleToSign =
+                formData.workflowStatus === 'in_progress' &&
+                attendee.status === 'pending' &&
+                isOwnSignature;
+
+              return (
+                <div
+                  key={attendee.id || index}
+                  className={cn(
+                    'border-2 border-slate-800 rounded-xl p-4 space-y-3 transition-colors',
+                    attendee.status === 'pending' ? 'bg-blue-50/40' : attendee.status === 'signed' ? 'bg-emerald-50/20' : 'bg-white'
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 bg-slate-900 text-white rounded text-xs font-mono font-semibold tabular-nums">
+                        #{String(attendee.slNo).padStart(2, '0')}
+                      </span>
+                      {formData.workflowStatus !== 'draft' && (
+                        <span className="font-mono text-xs font-semibold px-2 py-0.5 bg-slate-100 text-primary border border-slate-200 rounded tabular-nums">
+                          {getAttendeeEmployeeId(attendee)}
+                        </span>
+                      )}
+                    </div>
+                    {formData.workflowStatus === 'draft' && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRow(index)}
+                        className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                        title="Remove row"
+                        aria-label={`Remove attendee row ${index + 1}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {formData.workflowStatus === 'draft' ? (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                          Employee ID
+                        </label>
+                        <input
+                          type="text"
+                          value={attendee.employeeId || ''}
+                          onChange={(e) => handleTraineeCustomChange(index, 'employeeId', e.target.value)}
+                          placeholder="EMP ID..."
+                          className="w-full h-11 px-3 bg-white border border-slate-200 rounded-lg text-base font-mono font-semibold text-primary outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                          Select Employee
+                        </label>
+                        <select
+                          value={attendee.userId || matchedSelectUser?.uid || ''}
+                          onChange={(e) => handleTraineeSelect(index, e.target.value)}
+                          className="w-full h-11 px-3 bg-white border border-slate-200 rounded-lg text-sm font-medium text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        >
+                          <option value="">Select registered employee...</option>
+                          {users.map((u) => (
+                            <option key={u.uid} value={u.uid}>
+                              {u.displayName} {u.employeeId ? `[ID: ${u.employeeId}]` : ''} ({u.email})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                          Or Custom Name
+                        </label>
+                        <input
+                          type="text"
+                          value={attendee.traineeName}
+                          onChange={(e) => handleTraineeCustomChange(index, 'traineeName', e.target.value)}
+                          placeholder="Or enter employee name..."
+                          className="w-full h-11 px-3 bg-white border border-slate-200 rounded-lg text-base text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        />
+                      </div>
+                      {attendee.email && (
+                        <p className="text-xs text-slate-500 break-all">
+                          Notification Email: <span className="font-mono text-slate-800 font-medium">{attendee.email}</span>
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-900 text-sm break-words">{attendee.traineeName}</p>
+                      {attendee.email && (
+                        <p className="text-xs text-slate-500 font-mono break-all">{attendee.email}</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-slate-200">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">Date and Signature</p>
+                    {attendee.status === 'signed' || attendee.signatureData ? (
+                      <div className="flex items-center justify-between gap-3 bg-white/80 p-2.5 rounded-lg border border-slate-200">
+                        <img
+                          src={attendee.signatureData}
+                          alt="Signature"
+                          className="h-8 max-w-[130px] object-contain border-b border-slate-400"
+                        />
+                        <span className="font-mono text-xs font-semibold text-slate-600 tabular-nums">
+                          {attendee.signedDate || formatDate(attendee.signedAt || formData.date)}
+                        </span>
+                      </div>
+                    ) : attendee.status === 'pending' ? (
+                      isEligibleToSign ? (
+                        <button
+                          type="button"
+                          disabled={saving || signatureModalOpen}
+                          onClick={() => openSignatureModal('trainee', index, attendee.traineeName)}
+                          className="w-full min-h-[44px] px-4 bg-primary hover:bg-primary/90 disabled:opacity-60 text-primary-foreground text-xs font-semibold rounded-lg transition-colors flex items-center justify-center gap-1.5 shadow-2xs"
+                        >
+                          <PenTool className="w-4 h-4" /> Sign (Your Turn)
+                        </button>
+                      ) : (
+                        <span className="text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-full inline-flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>Awaiting {attendee.traineeName || `Attendee #${attendee.slNo}`}&apos;s Signature</span>
+                        </span>
+                      )
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        {formData.workflowStatus === 'draft' ? 'Draft' : 'Waiting Turn'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop Attendees Table (>= md) */}
+          <div className="hidden md:block border-2 border-slate-800 rounded-lg overflow-x-auto bg-white">
             <table className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="bg-slate-50 border-b-2 border-slate-800 text-slate-900">
@@ -2444,7 +2656,7 @@ export default function TrainingRegisterDetail() {
               <button
                 type="button"
                 onClick={handleAddRow}
-                className="flex items-center gap-2 h-9 px-4 border border-dashed border-primary/50 text-primary hover:bg-primary/5 rounded-lg text-xs font-semibold transition-colors"
+                className="w-full sm:w-auto flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-9 px-4 border border-dashed border-primary/50 text-primary hover:bg-primary/5 rounded-lg text-xs font-semibold transition-colors"
               >
                 <Plus className="w-4 h-4" /> Add Trainee (Row #{formData.attendees.length + 1})
               </button>
@@ -2453,7 +2665,7 @@ export default function TrainingRegisterDetail() {
         </div>
 
         {/* DOCUMENT FOOTER (MATCHING REFERENCE IMAGE: OPS-TRG-REG V1.1.3 | Date: 27-Jul-2026 | Confidential | Page 1 of 1) */}
-        <div className="pt-6 border-t-2 border-slate-800 flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
+        <div className="pt-6 border-t-2 border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-2 text-center sm:text-left text-xs text-slate-500 font-mono tabular-nums">
           <div>
             {formData.templateDocCode || 'OPS-TRG-REG'} {formData.templateVersion || 'V1.1.3'} | Date: {formData.templateEffectiveDate || '27-Jul-2026'}
           </div>
@@ -2465,39 +2677,43 @@ export default function TrainingRegisterDetail() {
       </div>
 
       {/* REPORT-WISE FULL LIFECYCLE AUDIT TRAIL */}
-      {!isNew && formData.id && (
-        <AuditLifecyclePanel
-          summary={buildTrainingRegisterLifecycle({
-            register: formData,
-            users: allUsersForAudit.length > 0 ? allUsersForAudit : users,
-            logs: registerAuditLogs,
-            templateConfig
-          })}
-          title="Register Audit Trail (Initiation to Closure)"
-        />
+      {!isNew && formData.id && registerLifecycleSummary && (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-xl border border-slate-200 p-5 animate-pulse">
+              <div className="h-5 w-64 bg-slate-200 rounded mb-3" />
+              <div className="h-24 bg-slate-100 rounded" />
+            </div>
+          }
+        >
+          <LazyAuditLifecyclePanel
+            summary={registerLifecycleSummary}
+            title="Register Audit Trail (Initiation to Closure)"
+          />
+        </Suspense>
       )}
 
       {/* Delete confirmation modal */}
       {showDeleteModal && canDeleteRegister && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-register-modal-title"
         >
-          <div className="bg-white p-6 rounded-xl shadow-xl border border-slate-200 max-w-sm w-full space-y-4">
+          <div className="bg-white p-5 sm:p-6 pb-safe rounded-t-2xl sm:rounded-xl shadow-xl border border-slate-200 max-w-sm w-full space-y-4">
             <h3 id="delete-register-modal-title" className="text-base font-semibold text-slate-900">
               Confirm Deletion
             </h3>
             <p className="text-sm text-slate-600 leading-relaxed">
               Are you sure you want to delete <strong className="text-slate-900 font-semibold">"{formData.trainingTitle || 'this training register'}"</strong>? This action cannot be undone.
             </p>
-            <div className="flex justify-end gap-2.5 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 disabled={isDeleting}
                 onClick={() => setShowDeleteModal(false)}
-                className="h-9 px-4 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors"
               >
                 Cancel
               </button>
@@ -2505,7 +2721,7 @@ export default function TrainingRegisterDetail() {
                 type="button"
                 disabled={isDeleting}
                 onClick={handleDeleteRegister}
-                className="h-9 px-4 text-sm bg-rose-600 text-white font-semibold rounded-lg hover:bg-rose-700 disabled:opacity-50 transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 text-sm bg-rose-600 text-white font-semibold rounded-lg hover:bg-rose-700 disabled:opacity-50 transition-colors"
               >
                 {isDeleting ? 'Deleting...' : 'Delete Register'}
               </button>
@@ -2516,47 +2732,49 @@ export default function TrainingRegisterDetail() {
 
       {/* Signature Capture Modal */}
       {signatureModalOpen && activeSignerTarget && (
-        <SignaturePadModal
-          isOpen={signatureModalOpen}
-          onClose={() => {
-            setSignatureModalOpen(false);
-            setActiveSignerTarget(null);
-          }}
-          onSave={handleSignatureCaptured}
-          title={
-            activeSignerTarget.type === 'trainer'
-              ? 'Trainer Sign-off & Verification'
-              : 'Digital Attendance Signature'
-          }
-          signerName={activeSignerTarget.signerName}
-          roleDescription={activeSignerTarget.roleDescription}
-          defaultDate={formData.date}
-          requireDocumentReview={false}
-          documentTitle={formData.documentTitle || formData.trainingTitle || 'Training Register'}
-          documentReviewedConfirmed={true}
-          onOpenDocumentReview={() => setDocReviewModalOpen(true)}
-        />
+        <Suspense fallback={null}>
+          <LazySignaturePadModal
+            isOpen={signatureModalOpen}
+            onClose={() => {
+              setSignatureModalOpen(false);
+              setActiveSignerTarget(null);
+            }}
+            onSave={handleSignatureCaptured}
+            title={
+              activeSignerTarget.type === 'trainer'
+                ? 'Trainer Sign-off & Verification'
+                : 'Digital Attendance Signature'
+            }
+            signerName={activeSignerTarget.signerName}
+            roleDescription={activeSignerTarget.roleDescription}
+            defaultDate={formData.date}
+            requireDocumentReview={false}
+            documentTitle={formData.documentTitle || formData.trainingTitle || 'Training Register'}
+            documentReviewedConfirmed={true}
+            onOpenDocumentReview={() => setDocReviewModalOpen(true)}
+          />
+        </Suspense>
       )}
 
       {/* Mandatory Document Review Viewer Modal (z-[60] to layer cleanly above SignaturePadModal) */}
       {docReviewModalOpen && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-slate-900/60 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="doc-review-modal-title"
         >
-          <div className="bg-white w-full max-w-3xl max-h-[90vh] rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-primary/10 text-primary border border-primary/20 rounded-lg">
+          <div className="bg-white w-full max-w-3xl max-h-[92dvh] sm:max-h-[90dvh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="p-2 bg-primary/10 text-primary border border-primary/20 rounded-lg shrink-0">
                   <FileCheck2 className="w-5 h-5" />
                 </div>
-                <div>
-                  <h3 id="doc-review-modal-title" className="text-base font-semibold text-slate-900">
+                <div className="min-w-0">
+                  <h3 id="doc-review-modal-title" className="text-base font-semibold text-slate-900 break-words">
                     {formData.documentTitle || formData.trainingTitle || 'Training Document Review'}
                   </h3>
-                  <p className="text-xs text-slate-500 font-mono">
+                  <p className="text-xs text-slate-500 font-mono truncate">
                     {formData.documentCode || formData.templateDocCode || 'SOP'}
                     {formatQuestionnaireVersion(formData.documentVersion || formData.templateVersion)
                       ? ` • Version ${formatQuestionnaireVersion(formData.documentVersion || formData.templateVersion)}`
@@ -2567,34 +2785,34 @@ export default function TrainingRegisterDetail() {
               <button
                 type="button"
                 onClick={() => setDocReviewModalOpen(false)}
-                className="p-2 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:p-2 flex items-center justify-center hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors shrink-0"
                 aria-label="Close document review"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 overflow-y-auto space-y-4 flex-1">
+            <div className="p-4 sm:p-6 overflow-y-auto space-y-4 flex-1">
               {formData.documentFileData && (
                 <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
                   {formData.documentFileData.startsWith('data:application/pdf') ? (
                     <iframe
                       src={formData.documentFileData}
                       title={formData.documentFileName || 'Training Document PDF'}
-                      className="w-full h-[380px] border-0"
+                      className="w-full h-[320px] sm:h-[380px] border-0"
                     />
                   ) : formData.documentFileData.startsWith('data:image/') ? (
                     <img
                       src={formData.documentFileData}
                       alt={formData.documentFileName || 'Training Document Image'}
-                      className="max-h-[380px] mx-auto object-contain p-2"
+                      className="max-h-[320px] sm:max-h-[380px] mx-auto object-contain p-2"
                     />
                   ) : null}
                 </div>
               )}
 
               {isSafeHttpUrl(formData.documentUrl) && (
-                <div className="p-4 rounded-xl border border-primary/20 bg-primary/5 flex items-center justify-between gap-4">
+                <div className="p-4 rounded-xl border border-primary/20 bg-primary/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
                   <div className="min-w-0">
                     <p className="text-xs font-semibold uppercase tracking-wider text-primary">External SOP / Document Link</p>
                     <p className="text-xs text-slate-600 truncate font-mono mt-0.5">{formData.documentUrl}</p>
@@ -2603,7 +2821,7 @@ export default function TrainingRegisterDetail() {
                     href={formData.documentUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-semibold shrink-0 inline-flex items-center gap-1.5 hover:bg-primary/90 transition-colors"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-semibold shrink-0 inline-flex items-center justify-center gap-1.5 hover:bg-primary/90 transition-colors"
                   >
                     <span>Open Reference Document</span>
                     <ExternalLink className="w-3.5 h-3.5" />
@@ -2622,15 +2840,15 @@ export default function TrainingRegisterDetail() {
               </div>
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+            <div className="px-4 sm:px-6 py-4 pb-safe border-t border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
               <p className="text-xs text-slate-500">
                 Confirming records your document review timestamp in the register audit trail.
               </p>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => setDocReviewModalOpen(false)}
-                  className="h-9 px-4 border border-slate-200 bg-white rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 border border-slate-200 bg-white rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
                 >
                   Close
                 </button>
@@ -2639,7 +2857,7 @@ export default function TrainingRegisterDetail() {
                     type="button"
                     disabled={docConfirming || currentUserHasReviewedDoc}
                     onClick={handleConfirmDocumentReview}
-                    className="h-9 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 shadow-2xs transition-colors"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>

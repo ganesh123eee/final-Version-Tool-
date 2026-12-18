@@ -1,4 +1,5 @@
 import express from "express";
+import compression from "compression";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import nodemailer from "nodemailer";
@@ -25,45 +26,182 @@ try {
   console.error("Failed to initialize Firebase in server.ts:", error);
 }
 
-async function getSMTPSettings() {
-  // Try to get from Firestore first
-  if (db) {
+interface CachedSmtpConfig {
+  host?: string;
+  port: number;
+  user?: string;
+  pass?: string;
+  from?: string;
+}
+
+const SMTP_CACHE_TTL_MS = 10 * 60_000;
+let cachedSmtpSettings: { value: CachedSmtpConfig; expiresAt: number } | null = null;
+let inFlightSmtpPromise: Promise<CachedSmtpConfig> | null = null;
+
+// Pooled transporter reuse keyed by SMTP credentials
+let cachedTransporterKey = "";
+let cachedTransporter: nodemailer.Transporter | null = null;
+
+function getOrCreateTransporter(cfg: CachedSmtpConfig): nodemailer.Transporter {
+  const key = `${cfg.host}|${cfg.port}|${cfg.user}|${cfg.pass}`;
+  if (cachedTransporter && cachedTransporterKey === key) {
+    return cachedTransporter;
+  }
+  if (cachedTransporter && typeof cachedTransporter.close === "function") {
     try {
-      const smtpDoc = await getDoc(doc(db, "settings", "smtp"));
-      if (smtpDoc.exists()) {
-        const data = smtpDoc.data().data;
-        if (data && data.host) {
-          console.log("Using SMTP settings from Firestore");
-          return {
-            host: data.host,
-            port: parseInt(data.port),
-            user: data.user,
-            pass: data.pass,
-            from: data.from || data.user
-          };
-        }
-      }
-    } catch (error) {
-      console.error("Error fetching SMTP settings from Firestore:", error);
-    }
+      cachedTransporter.close();
+    } catch {}
+  }
+  cachedTransporterKey = key;
+  cachedTransporter = nodemailer.createTransport({
+    pool: true,
+    maxConnections: 3,
+    maxMessages: 100,
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.port === 465,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass,
+    },
+    connectionTimeout: 5000,
+    greetingTimeout: 5000,
+    socketTimeout: 8000,
+    tls: {
+      rejectUnauthorized: false,
+      minVersion: "TLSv1.2",
+    },
+    requireTLS: cfg.port === 587,
+    debug: false,
+    logger: false,
+  });
+  return cachedTransporter;
+}
+
+function invalidateSmtpCache() {
+  cachedSmtpSettings = null;
+  cachedTransporterKey = "";
+  if (cachedTransporter && typeof cachedTransporter.close === "function") {
+    try {
+      cachedTransporter.close();
+    } catch {}
+  }
+  cachedTransporter = null;
+}
+
+async function getSMTPSettings(forceRefresh = false): Promise<CachedSmtpConfig> {
+  const now = Date.now();
+  if (!forceRefresh && cachedSmtpSettings && cachedSmtpSettings.expiresAt > now) {
+    return cachedSmtpSettings.value;
+  }
+  if (!forceRefresh && inFlightSmtpPromise) {
+    return inFlightSmtpPromise;
   }
 
-  // Fallback to environment variables
-  console.log("Using SMTP settings from environment variables");
-  return {
-    host: process.env.SMTP_HOST,
-    port: parseInt(process.env.SMTP_PORT || "587"),
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-    from: process.env.SMTP_FROM || process.env.SMTP_USER
-  };
+  inFlightSmtpPromise = (async () => {
+    try {
+      if (db) {
+        try {
+          const smtpDoc = await getDoc(doc(db, "settings", "smtp"));
+          if (smtpDoc.exists()) {
+            const data = smtpDoc.data().data;
+            if (data && data.host) {
+              const cfg: CachedSmtpConfig = {
+                host: data.host,
+                port: parseInt(data.port || "587", 10),
+                user: data.user,
+                pass: data.pass,
+                from: data.from || data.user,
+              };
+              cachedSmtpSettings = { value: cfg, expiresAt: Date.now() + SMTP_CACHE_TTL_MS };
+              return cfg;
+            }
+          }
+        } catch (error) {
+          console.error("Error fetching SMTP settings from Firestore:", error);
+        }
+      }
+
+      const fallbackCfg: CachedSmtpConfig = {
+        host: process.env.SMTP_HOST,
+        port: parseInt(process.env.SMTP_PORT || "587", 10),
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+        from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      };
+      cachedSmtpSettings = { value: fallbackCfg, expiresAt: Date.now() + SMTP_CACHE_TTL_MS };
+      return fallbackCfg;
+    } finally {
+      inFlightSmtpPromise = null;
+    }
+  })();
+
+  return inFlightSmtpPromise;
+}
+
+// Background email queue so automated workflow triggers never stall UI actions
+interface QueuedEmailJob {
+  cfg: CachedSmtpConfig;
+  to: string | string[];
+  subject: string;
+  html: string;
+  attempts: number;
+}
+const emailQueue: QueuedEmailJob[] = [];
+let emailWorkerRunning = false;
+
+async function processEmailQueue() {
+  if (emailWorkerRunning) return;
+  emailWorkerRunning = true;
+  try {
+    while (emailQueue.length > 0) {
+      const job = emailQueue.shift()!;
+      try {
+        const transporter = getOrCreateTransporter(job.cfg);
+        await transporter.sendMail({
+          from: job.cfg.from,
+          to: job.to,
+          subject: job.subject,
+          html: job.html,
+        });
+      } catch (err) {
+        if (job.attempts < 2) {
+          job.attempts += 1;
+          emailQueue.push(job);
+        } else {
+          console.error("Background email delivery failed after retries:", err);
+        }
+      }
+    }
+  } finally {
+    emailWorkerRunning = false;
+  }
 }
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
 
+  app.set("etag", "strong");
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: "20mb" }));
+
+  // Request timing middleware for API calls
+  app.use("/api", (req, res, next) => {
+    const start = performance.now();
+    const origEnd = res.end.bind(res);
+    res.end = ((...args: any[]) => {
+      const elapsedMs = Math.round((performance.now() - start) * 10) / 10;
+      if (!res.headersSent) {
+        res.setHeader("X-Response-Time", `${elapsedMs}ms`);
+      }
+      if (req.path !== "/health") {
+        console.info(`[Perf:api] ${req.method} ${req.originalUrl} -> ${res.statusCode} in ${elapsedMs}ms`);
+      }
+      return origEnd(...args);
+    }) as any;
+    next();
+  });
 
   // Shared server-side Gemini client
   const getGeminiClient = () => {
@@ -77,6 +215,12 @@ async function startServer() {
 
   // API Routes
   app.get("/api/health", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ status: "ok" });
+  });
+
+  app.post("/api/smtp-cache/invalidate", (_req, res) => {
+    invalidateSmtpCache();
     res.json({ status: "ok" });
   });
 
@@ -478,8 +622,10 @@ Rules:
   };
 
   app.get("/api/smtp-status", async (req, res) => {
-    const { host, port, user, pass, from } = await getSMTPSettings();
+    const forceRefresh = req.query.refresh === "1";
+    const { host, port, user, pass, from } = await getSMTPSettings(forceRefresh);
     const isConfigured = !!(host && port && user && pass);
+    res.setHeader("Cache-Control", forceRefresh ? "no-store" : "public, max-age=30, stale-while-revalidate=60");
     res.json({
       SMTP_HOST: !!host,
       SMTP_PORT: !!port,
@@ -495,7 +641,7 @@ Rules:
   });
 
   app.post("/api/send-email", async (req, res) => {
-    const { to, subject, html } = req.body || {};
+    const { to, subject, html, background } = req.body || {};
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     const recipients = Array.isArray(to) ? to : typeof to === "string" ? to.split(",").map((s) => s.trim()).filter(Boolean) : [];
@@ -505,43 +651,32 @@ Rules:
       return res.status(400).json({ error: "Invalid email payload: valid recipient email(s), subject (<= 300 chars), and html (<= 500KB) are required." });
     }
 
-    // Check for SMTP configuration
-    const { host, port, user, pass, from } = await getSMTPSettings();
+    // Check for SMTP configuration (uses 10-minute server cache)
+    const smtpCfg = await getSMTPSettings();
+    const { host, port, user, pass, from } = smtpCfg;
 
     if (!host || !user || !pass) {
       console.warn("SMTP configuration is missing. Email not sent.");
-      console.log("Email that would have been sent:", { to: recipients, subject });
-      // We'll return 200 but with a warning to avoid breaking the frontend
       return res.status(200).json({ 
         status: "warning", 
         message: "Email not sent because SMTP configuration is missing. Please configure SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASS in the Secrets panel." 
       });
     }
 
-    try {
-      const transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465, // true for 465, false for other ports
-        auth: {
-          user,
-          pass,
-        },
-        // Aggressive timeouts so unconfigured/slow SMTP servers never hang the request
-        connectionTimeout: 5000,
-        greetingTimeout: 5000,
-        socketTimeout: 8000,
-        tls: {
-          // Do not fail on invalid certs
-          rejectUnauthorized: false,
-          minVersion: 'TLSv1.2'
-        },
-        // Force STARTTLS for port 587
-        requireTLS: port === 587,
-        debug: false,
-        logger: false
+    if (background === true) {
+      emailQueue.push({
+        cfg: smtpCfg,
+        to,
+        subject,
+        html,
+        attempts: 0
       });
+      void processEmailQueue();
+      return res.status(202).json({ status: "ok", queued: true, message: "Email queued for delivery" });
+    }
 
+    try {
+      const transporter = getOrCreateTransporter(smtpCfg);
       await transporter.sendMail({
         from,
         to,
@@ -556,8 +691,6 @@ Rules:
       let errorMessage = "Failed to send email";
       let details = error.message || String(error);
 
-      // Specific handling for Microsoft 365 / Outlook authentication errors
-      // Error 535 5.7.139 is a very common Office 365 error indicating SMTP AUTH is disabled
       if (details.includes("535 5.7.139")) {
         errorMessage = "Microsoft 365 SMTP Authentication Failed";
         details = "The SMTP server (Office 365) rejected your login. This is a common security restriction in Microsoft 365.\n\nREQUIRED ACTIONS:\n1. ENABLE SMTP AUTH: Open Microsoft 365 Admin Center > Users > Active Users > Select User > Mail > Manage email apps > Check 'Authenticated SMTP' and Save.\n2. APP PASSWORD: If you have Multi-Factor Authentication (MFA) enabled, you MUST generate and use an 'App Password' instead of your regular password.\n3. DISABLE SECURITY DEFAULTS: If the above doesn't work, your organization might have 'Security Defaults' enabled which blocks SMTP AUTH. This must be disabled in Azure AD / Entra ID by an admin.\n\nOfficial Microsoft Guide: https://aka.ms/smtp-auth-disabled";
@@ -573,6 +706,12 @@ Rules:
     }
   });
 
+  // Cache static logo and public assets
+  app.use("/logo.svg", (_req, res, next) => {
+    res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+    next();
+  });
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -582,8 +721,27 @@ Rules:
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      "/assets",
+      express.static(path.join(distPath, "assets"), {
+        maxAge: "365d",
+        immutable: true,
+        etag: true
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        maxAge: "1d",
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith("index.html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        }
+      })
+    );
     app.get('*', (req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

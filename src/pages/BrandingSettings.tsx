@@ -314,17 +314,17 @@ export default function BrandingSettings() {
                     <input 
                       id="branding-logo-url"
                       type="text"
-                      className="flex-1 h-10 px-3 bg-white border border-slate-200 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-xs sm:text-sm font-mono text-slate-800 placeholder:text-slate-400"
+                      className="flex-1 h-11 sm:h-10 px-3 bg-white border border-slate-200 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-base sm:text-sm font-mono text-slate-800 placeholder:text-slate-400"
                       value={settings.logoUrl}
                       onChange={(e) => setSettings({ ...settings, logoUrl: e.target.value })}
                       placeholder="https://example.com/logo.png or upload below"
                     />
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={handleSaveLogoUrl}
                         disabled={savingLogo || uploading}
-                        className="h-10 px-3 bg-primary text-primary-foreground text-xs font-medium rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 shrink-0 flex items-center gap-1.5"
+                        className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-3 bg-primary text-primary-foreground text-xs font-medium rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 shrink-0 flex items-center justify-center gap-1.5"
                         title="Apply and save this logo URL"
                       >
                         {savingLogo ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
@@ -337,7 +337,7 @@ export default function BrandingSettings() {
                           await updateBranding({ logoUrl: '/logo.svg' });
                           toast.success('Logo reset to default logo');
                         }}
-                        className="h-10 px-3 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 rounded-lg border border-slate-200 transition-colors shrink-0"
+                        className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-3 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 rounded-lg border border-slate-200 transition-colors shrink-0"
                         title="Reset to the default AssessPro SVG logo"
                       >
                         Default
@@ -350,7 +350,7 @@ export default function BrandingSettings() {
                             await updateBranding({ logoUrl: '' });
                             toast.success('Logo removed');
                           }}
-                          className="h-10 px-3 text-rose-600 hover:bg-rose-50 text-xs font-medium rounded-lg border border-rose-200 transition-colors shrink-0"
+                          className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-3 text-rose-600 hover:bg-rose-50 text-xs font-medium rounded-lg border border-rose-200 transition-colors shrink-0"
                           title="Remove logo and use default shield icon"
                         >
                           Remove
@@ -527,7 +527,7 @@ export default function BrandingSettings() {
                 type="button"
                 onClick={handleSave}
                 disabled={saving}
-                className="h-10 flex items-center gap-2 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 h-11 sm:h-10 flex items-center justify-center gap-2 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
               >
                 {saving ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <Save className="w-4 h-4" />}
                 <span>Save Branding Settings</span>
@@ -584,36 +584,38 @@ export default function BrandingSettings() {
                 <label htmlFor="custom-env-scope-id" className="text-xs font-semibold text-slate-500 uppercase tracking-wider block">
                   Custom Environment / Client Scope ID
                 </label>
-                <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                <div className="flex flex-col sm:flex-row sm:flex-nowrap gap-2">
                   <input
                     id="custom-env-scope-id"
                     type="text"
                     value={customEnvId}
                     onChange={(e) => setCustomEnvId(e.target.value)}
                     placeholder="e.g. client_branch_a, local, production"
-                    className="flex-1 h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 font-mono"
+                    className="flex-1 h-11 sm:h-10 px-3 text-base sm:text-sm bg-white border border-slate-200 rounded-lg text-slate-900 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 font-mono"
                   />
-                  <button
-                    type="button"
-                    onClick={handleUpdateEnv}
-                    disabled={savingEnv || customEnvId === envInfo.id}
-                    className="h-10 px-4 bg-slate-100 text-slate-800 border border-slate-200 text-xs font-medium rounded-lg hover:bg-slate-200/70 disabled:opacity-50 transition-colors shrink-0"
-                  >
-                    {savingEnv ? 'Switching...' : 'Switch Scope'}
-                  </button>
-                  {customEnvId !== 'auto' && (
+                  <div className="flex gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        environmentService.setEnvironmentId(null);
-                        window.location.reload();
-                      }}
-                      className="h-10 px-3 text-xs text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors shrink-0"
-                      title="Reset to automatic detection"
+                      onClick={handleUpdateEnv}
+                      disabled={savingEnv || customEnvId === envInfo.id}
+                      className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-4 bg-slate-100 text-slate-800 border border-slate-200 text-xs font-medium rounded-lg hover:bg-slate-200/70 disabled:opacity-50 transition-colors shrink-0"
                     >
-                      Reset to Auto
+                      {savingEnv ? 'Switching...' : 'Switch Scope'}
                     </button>
-                  )}
+                    {customEnvId !== 'auto' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          environmentService.setEnvironmentId(null);
+                          window.location.reload();
+                        }}
+                        className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-10 px-3 text-xs text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors shrink-0"
+                        title="Reset to automatic detection"
+                      >
+                        Reset to Auto
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <p className="text-xs text-slate-500">
                   By default, the environment is automatically detected from the hostname (e.g. &quot;local&quot; for laptop localhost, or domain name for separate servers).
@@ -642,7 +644,7 @@ export default function BrandingSettings() {
                   type="button"
                   onClick={() => setShowResetModal(true)}
                   disabled={resetting}
-                  className="h-10 flex items-center gap-2 px-5 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 h-11 sm:h-10 flex items-center justify-center gap-2 px-5 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50"
                 >
                   {resetting ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
                   <span>Reset All Transactional Data</span>
@@ -740,9 +742,9 @@ export default function BrandingSettings() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="reset-data-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-rose-200 shadow-xl p-6 space-y-4">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-rose-200 shadow-xl p-5 sm:p-6 space-y-4 pb-safe">
             <div className="flex items-center gap-3 text-rose-600">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h3 id="reset-data-modal-title" className="text-lg font-semibold text-slate-900">Confirm Transactional Data Reset</h3>
@@ -755,7 +757,7 @@ export default function BrandingSettings() {
                 type="button"
                 disabled={resetting}
                 onClick={() => setShowResetModal(false)}
-                className="h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
               >
                 Cancel
               </button>
@@ -763,7 +765,7 @@ export default function BrandingSettings() {
                 type="button"
                 disabled={resetting}
                 onClick={handleResetData}
-                className="h-9 px-4 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50 flex items-center gap-2"
+                className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 h-11 sm:h-9 px-4 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 {resetting && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>Confirm Reset</span>

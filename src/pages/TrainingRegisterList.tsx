@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { Link } from 'react-router-dom';
 import { 
   Plus, 
@@ -21,15 +21,25 @@ import { firestoreService } from '../services/firestoreService';
 import { AuditLog, TrainingRegister, TrainingRegisterTemplateConfig, User as UserType } from '../types';
 import { formatDate, normalizeTimeTo24h, cn } from '../lib/utils';
 import { trainingRegisterService } from '../services/trainingRegisterService';
-import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
 import { buildTrainingRegisterLifecycle, LifecycleReportSummary } from '../utils/auditLifecycle';
+import { getCachedAuditLifecycleSummary, setCachedAuditLifecycleSummary } from '../utils/auditReportCache';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { PaginationBar } from '../components/PaginationBar';
+import { startPerfTimer } from '../utils/perfMonitor';
+
+const LazyAuditLifecyclePanel = lazy(() =>
+  import('../components/AuditLifecyclePanel').then((m) => ({ default: m.AuditLifecyclePanel }))
+);
 
 export default function TrainingRegisterList() {
   const { user: currentUser, branding, isAdmin, isHR, isQM, hasPermission } = useAuth();
   const [registers, setRegisters] = useState<TrainingRegister[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 300);
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [registerToDelete, setRegisterToDelete] = useState<TrainingRegister | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -59,26 +69,41 @@ export default function TrainingRegisterList() {
     currentUser?.role === 'hr_admin'
   );
 
-  useEffect(() => {
-    const unsubscribe = firestoreService.subscribeToCollection<TrainingRegister>(
-      'training_registers',
-      [],
-      (data) => {
-        // Guarantee every item has a valid id and sort descending by creation date
-        const mapped = data.map((item) => ({
-          ...item,
-          id: item.id || (item as any)._id || ''
-        }));
+  const loadRegisters = async (forceRefresh = false) => {
+    const endTimer = startPerfTimer('page', 'TrainingRegisterList');
+    try {
+      const data = await firestoreService.getCollection<TrainingRegister>(
+        'training_registers',
+        forceRefresh ? [] : [],
+        forceRefresh ? { forceRefresh: true } : undefined
+      );
+      const mapped = data.map((item) => ({
+        ...item,
+        id: item.id || (item as any)._id || ''
+      }));
+      setRegisters(
+        mapped.sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        )
+      );
+      endTimer({ count: mapped.length });
+    } catch (err) {
+      console.error('Failed to load training registers:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
 
-        setRegisters(
-          mapped.sort(
-            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-          )
-        );
-        setLoading(false);
+  useEffect(() => {
+    void loadRegisters();
+    const onUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (!detail || detail.path === 'training_registers') {
+        void loadRegisters();
       }
-    );
-    return () => unsubscribe();
+    };
+    window.addEventListener('assesspro:cache-updated', onUpdated);
+    return () => window.removeEventListener('assesspro:cache-updated', onUpdated);
   }, []);
 
   const handleDelete = async (reg: TrainingRegister) => {
@@ -115,6 +140,7 @@ export default function TrainingRegisterList() {
       );
       toast.success('Training Register deleted successfully', { id: toastId });
       setRegisterToDelete(null);
+      setRegisters((prev) => prev.filter((item) => item.id !== reg.id));
     } catch (err: any) {
       console.error('Failed to delete register:', err);
       toast.error(err?.message || 'Failed to delete training register', { id: toastId });
@@ -141,17 +167,23 @@ export default function TrainingRegisterList() {
   };
 
   const fetchRegisterLifecycleSummary = async (register: TrainingRegister): Promise<LifecycleReportSummary> => {
+    const versionKey = `${register.updatedAt || ''}|${register.workflowStatus}|${(register.attendees || []).filter(a => a.status === 'signed').length}`;
+    const cached = getCachedAuditLifecycleSummary(`reg:${register.id}`, versionKey);
+    if (cached) return cached;
+
     const [allUsers, logs, tmplCfg] = await Promise.all([
       firestoreService.getCollection<UserType>('users'),
-      firestoreService.getCollection<AuditLog>('auditLogs'),
+      firestoreService.getAuditLogsForEntity<AuditLog>(register.id),
       trainingRegisterService.getTemplateConfig().catch(() => null)
     ]);
-    return buildTrainingRegisterLifecycle({
+    const summary = buildTrainingRegisterLifecycle({
       register,
       users: allUsers,
       logs,
       templateConfig: tmplCfg as TrainingRegisterTemplateConfig | null
     });
+    setCachedAuditLifecycleSummary(`reg:${register.id}`, versionKey, summary, register.workflowStatus === 'completed');
+    return summary;
   };
 
   const handleOpenAuditTrail = async (register: TrainingRegister) => {
@@ -220,8 +252,6 @@ export default function TrainingRegisterList() {
     }
   };
 
-  const deferredSearchTerm = useDeferredValue(searchTerm);
-
   const visibleRegisters = useMemo(() => registers.filter((r) => {
     if (canManageRegisters) return true;
     if (!currentUser) return false;
@@ -246,7 +276,7 @@ export default function TrainingRegisterList() {
   }), [registers, canManageRegisters, currentUser]);
 
   const filteredRegisters = useMemo(() => {
-    const term = deferredSearchTerm.toLowerCase();
+    const term = debouncedSearchTerm.toLowerCase();
     return visibleRegisters.filter((r) => {
       const matchesSearch =
         !term ||
@@ -258,7 +288,16 @@ export default function TrainingRegisterList() {
       const matchesStatus = statusFilter === 'all' || r.workflowStatus === statusFilter;
       return matchesSearch && matchesStatus;
     });
-  }, [visibleRegisters, deferredSearchTerm, statusFilter]);
+  }, [visibleRegisters, debouncedSearchTerm, statusFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearchTerm, statusFilter]);
+
+  const paginatedRegisters = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filteredRegisters.slice(start, start + pageSize);
+  }, [filteredRegisters, currentPage, pageSize]);
 
   return (
     <div className="space-y-6">
@@ -271,10 +310,10 @@ export default function TrainingRegisterList() {
           </p>
         </div>
         {canManageRegisters && (
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 w-full sm:w-auto">
             <Link
               to="/training-registers/new"
-              className="inline-flex items-center gap-2 px-4 h-10 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors shadow-2xs text-sm"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 min-h-[44px] sm:min-h-0 sm:h-10 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors shadow-2xs text-sm"
             >
               <Plus className="w-4 h-4" />
               <span>New Training Register</span>
@@ -291,7 +330,7 @@ export default function TrainingRegisterList() {
             type="text"
             aria-label="Search training registers"
             placeholder="Search by training title, trainer, date..."
-            className="w-full h-10 pl-9 pr-3 bg-white border border-slate-200 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm text-slate-900 placeholder:text-slate-400 transition-all"
+            className="w-full h-11 sm:h-10 pl-9 pr-3 bg-white border border-slate-200 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 transition-all"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
           />
@@ -303,7 +342,7 @@ export default function TrainingRegisterList() {
             aria-label="Filter by workflow status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="w-full sm:w-auto h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 cursor-pointer"
+            className="w-full sm:w-auto h-11 sm:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-700 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 cursor-pointer"
           >
             <option value="all">All Statuses</option>
             <option value="draft">Draft</option>
@@ -316,12 +355,13 @@ export default function TrainingRegisterList() {
 
       {/* Registers List Table */}
       {loading ? (
-        <div className="bg-white border border-slate-200 rounded-xl shadow-xs flex flex-col items-center justify-center h-64 gap-3">
-          <Loader2 className="w-7 h-7 animate-spin text-primary" />
-          <p className="text-sm text-slate-500">Loading training registers...</p>
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs p-4 space-y-3 animate-pulse">
+          {[1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="h-12 bg-slate-100 rounded-lg" />
+          ))}
         </div>
       ) : filteredRegisters.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-4 shadow-xs">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 sm:p-12 text-center space-y-4 shadow-xs">
           <div className="w-12 h-12 rounded-xl bg-slate-50 border border-slate-200 text-slate-400 flex items-center justify-center mx-auto">
             <BookOpen className="w-6 h-6" />
           </div>
@@ -336,7 +376,7 @@ export default function TrainingRegisterList() {
           {canManageRegisters && (
             <Link
               to="/training-registers/new"
-              className="inline-flex items-center gap-2 px-4 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 min-h-[44px] sm:min-h-0 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
             >
               <Plus className="w-4 h-4" /> Create Training Register
             </Link>
@@ -344,7 +384,183 @@ export default function TrainingRegisterList() {
         </div>
       ) : (
         <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-          <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+          {/* Mobile Stacked Cards (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {paginatedRegisters.map((reg) => {
+              const signedCount = (reg.attendees || []).filter((a) => a.status === 'signed' || a.signatureData).length;
+              const totalAttendees = (reg.attendees || []).length;
+              const isCompleted = reg.workflowStatus === 'completed';
+
+              const uEmail = currentUser?.email?.toLowerCase().trim() || '';
+              const uName = currentUser?.displayName?.toLowerCase().trim() || '';
+              const uEmpId = currentUser?.employeeId?.toLowerCase().trim() || '';
+              const curAtt = (reg.attendees || [])[reg.currentSignerIndex];
+              const isMyAttendeeTurn =
+                reg.workflowStatus === 'in_progress' &&
+                curAtt?.status === 'pending' &&
+                Boolean(
+                  currentUser && (
+                    (curAtt.userId && (curAtt.userId === currentUser.uid || (currentUser.id && curAtt.userId === currentUser.id))) ||
+                    (curAtt.employeeId && (
+                      curAtt.employeeId === currentUser.uid ||
+                      (currentUser.id && curAtt.employeeId === currentUser.id) ||
+                      (uEmpId && curAtt.employeeId.toLowerCase().trim() === uEmpId)
+                    )) ||
+                    (curAtt.email && uEmail && curAtt.email.toLowerCase().trim() === uEmail)
+                  )
+                );
+              const isMyTrainerTurn =
+                reg.workflowStatus === 'awaiting_trainer' &&
+                Boolean(
+                  currentUser && (
+                    (reg.trainerId && (reg.trainerId === currentUser.uid || (currentUser.id && reg.trainerId === currentUser.id))) ||
+                    (reg.trainerEmail && uEmail && reg.trainerEmail.toLowerCase().trim() === uEmail) ||
+                    (reg.trainerName && uName && reg.trainerName.toLowerCase().trim() === uName)
+                  )
+                );
+              const needsMySignature = isMyAttendeeTurn || isMyTrainerTurn;
+
+              return (
+                <div key={reg.id} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <Link
+                        to={`/training-registers/${reg.id}`}
+                        className="text-sm font-semibold text-slate-900 hover:text-primary break-words"
+                      >
+                        {reg.trainingTitle || 'Untitled Register'}
+                      </Link>
+                      <p className="text-xs font-mono text-slate-500 mt-0.5">
+                        {reg.templateDocCode} {reg.templateVersion}
+                      </p>
+                    </div>
+                    <span
+                      className={cn(
+                        'px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider border shrink-0',
+                        isCompleted
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : reg.workflowStatus === 'in_progress'
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : reg.workflowStatus === 'awaiting_trainer'
+                          ? 'bg-amber-50 text-amber-700 border-amber-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      )}
+                    >
+                      {reg.workflowStatus.replace('_', ' ')}
+                    </span>
+                  </div>
+
+                  <div className="bg-slate-50/80 border border-slate-200/70 rounded-lg p-3 grid grid-cols-2 gap-2.5 text-xs">
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Date &amp; Time</p>
+                      <p className="font-mono font-semibold text-slate-800 tabular-nums mt-0.5">{formatDate(reg.date)}</p>
+                      <p className="text-slate-500 tabular-nums">
+                        {normalizeTimeTo24h(reg.startTime) || reg.startTime} - {normalizeTimeTo24h(reg.endTime) || reg.endTime}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Trainer</p>
+                      <p className="font-medium text-slate-800 truncate mt-0.5">{reg.trainerName}</p>
+                      {reg.trainerSignatureData ? (
+                        <span className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
+                          <CheckCircle2 className="w-3 h-3" /> Signed
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-500 mt-0.5 inline-block">{reg.modeOfTraining}</span>
+                      )}
+                    </div>
+                    <div className="col-span-2 pt-2 border-t border-slate-200/70 flex items-center justify-between gap-3">
+                      <span className="text-slate-500 font-medium">Attendees Signed</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                          {signedCount} / {totalAttendees}
+                        </span>
+                        <div className="w-24 bg-slate-200 rounded-full h-1.5 overflow-hidden">
+                          <div
+                            className="bg-primary h-full rounded-full transition-all"
+                            style={{ width: totalAttendees ? `${(signedCount / totalAttendees) * 100}%` : '0%' }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link
+                      to={`/training-registers/${reg.id}`}
+                      className={cn(
+                        'flex-1 min-w-[130px] min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 border rounded-lg transition-colors text-xs font-semibold',
+                        needsMySignature
+                          ? 'bg-primary text-primary-foreground border-primary hover:bg-primary/90'
+                          : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
+                      )}
+                    >
+                      <Eye className={cn('w-4 h-4', needsMySignature ? 'text-primary-foreground' : 'text-primary')} />
+                      <span>{needsMySignature ? 'Open & Sign' : 'View'}</span>
+                    </Link>
+                    <button
+                      type="button"
+                      disabled={auditModalLoadingId === reg.id}
+                      onClick={() => handleOpenAuditTrail(reg)}
+                      className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center border border-sky-200 bg-sky-50/50 rounded-lg hover:bg-sky-50 text-sky-700 transition-colors disabled:opacity-50"
+                      aria-label={`View audit trail for ${reg.trainingTitle || 'training register'}`}
+                    >
+                      {auditModalLoadingId === reg.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <History className="w-4 h-4" />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingAuditId === reg.id}
+                      onClick={() => handleDownloadAuditPdf(reg)}
+                      className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center border border-sky-200 bg-sky-50/50 rounded-lg hover:bg-sky-50 text-sky-700 transition-colors disabled:opacity-50"
+                      aria-label={`Download Final Audit Report PDF for ${reg.trainingTitle || 'training register'}`}
+                    >
+                      {downloadingAuditId === reg.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
+                    </button>
+                    {canDownloadRegister && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={downloadingId === reg.id}
+                          onClick={() => handleDownload(reg)}
+                          className={cn(
+                            'min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition-colors border',
+                            isCompleted
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                              : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-600'
+                          )}
+                          aria-label={`Download PDF for ${reg.trainingTitle || 'training register'}`}
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={downloadingCombinedId === reg.id}
+                          onClick={() => handleDownloadWithAudit(reg)}
+                          className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg transition-colors border bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 disabled:opacity-50"
+                          aria-label={`Download document with Final Audit Report PDF for ${reg.trainingTitle || 'training register'}`}
+                        >
+                          {downloadingCombinedId === reg.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileCheck2 className="w-4 h-4" />}
+                        </button>
+                      </>
+                    )}
+                    {canDeleteRegister && (
+                      <button
+                        type="button"
+                        onClick={() => setRegisterToDelete(reg)}
+                        className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center border border-slate-200 bg-white rounded-lg hover:bg-rose-50 hover:border-rose-200 text-slate-500 hover:text-rose-600 transition-colors"
+                        aria-label={`Delete ${reg.trainingTitle || 'training register'}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto max-h-[600px] overflow-y-auto">
             <table className="w-full text-left text-sm border-collapse">
               <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200 text-xs font-semibold text-slate-600 uppercase tracking-wider">
                 <tr>
@@ -358,7 +574,7 @@ export default function TrainingRegisterList() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredRegisters.map((reg) => {
+                {paginatedRegisters.map((reg) => {
                   const signedCount = (reg.attendees || []).filter((a) => a.status === 'signed' || a.signatureData).length;
                   const totalAttendees = (reg.attendees || []).length;
                   const isCompleted = reg.workflowStatus === 'completed';
@@ -575,6 +791,17 @@ export default function TrainingRegisterList() {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            currentPage={currentPage}
+            totalItems={filteredRegisters.length}
+            pageSize={pageSize}
+            onPageChange={setCurrentPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setCurrentPage(1);
+            }}
+            itemLabel="registers"
+          />
         </div>
       )}
 
@@ -584,19 +811,19 @@ export default function TrainingRegisterList() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="del-reg-list-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white p-6 rounded-xl shadow-xl border border-slate-200 max-w-sm w-full space-y-4">
+          <div className="bg-white p-5 sm:p-6 pb-safe rounded-t-2xl sm:rounded-xl shadow-xl border border-slate-200 max-w-sm w-full space-y-4">
             <h3 id="del-reg-list-title" className="text-base font-semibold text-slate-900">Confirm Deletion</h3>
             <p className="text-sm text-slate-600 leading-relaxed">
               Are you sure you want to delete <strong className="text-slate-900 font-semibold">&ldquo;{registerToDelete.trainingTitle || 'Untitled Register'}&rdquo;</strong>? This action cannot be undone.
             </p>
-            <div className="flex justify-end gap-2.5 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 disabled={isDeleting}
                 onClick={() => setRegisterToDelete(null)}
-                className="px-4 h-9 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
+                className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
               >
                 Cancel
               </button>
@@ -604,7 +831,7 @@ export default function TrainingRegisterList() {
                 type="button"
                 disabled={isDeleting}
                 onClick={() => handleDelete(registerToDelete)}
-                className="px-4 h-9 text-sm bg-rose-600 text-white font-medium rounded-lg hover:bg-rose-700 disabled:opacity-50 transition-colors"
+                className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 text-sm bg-rose-600 text-white font-medium rounded-lg hover:bg-rose-700 disabled:opacity-50 transition-colors"
               >
                 {isDeleting ? 'Deleting...' : 'Delete'}
               </button>
@@ -618,13 +845,13 @@ export default function TrainingRegisterList() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="reg-audit-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-5xl max-h-[90vh] rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
-              <div>
-                <h3 id="reg-audit-modal-title" className="text-lg font-semibold text-slate-900">Training Register Audit Trail Report</h3>
-                <p className="text-xs text-slate-600 mt-0.5">{auditModalSummary.entityTitle}</p>
+          <div className="bg-white w-full max-w-5xl max-h-[92dvh] sm:max-h-[90dvh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/80">
+              <div className="min-w-0">
+                <h3 id="reg-audit-modal-title" className="text-base sm:text-lg font-semibold text-slate-900">Training Register Audit Trail Report</h3>
+                <p className="text-xs text-slate-600 mt-0.5 truncate">{auditModalSummary.entityTitle}</p>
               </div>
               <button
                 type="button"
@@ -633,26 +860,28 @@ export default function TrainingRegisterList() {
                   setAuditModalRegister(null);
                 }}
                 aria-label="Close audit trail modal"
-                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:p-1.5 flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-6 overflow-y-auto flex-1">
-              <AuditLifecyclePanel
-                summary={auditModalSummary}
-                compact
-                title="Register Final Audit Report (Changes & Activities)"
-              />
+            <div className="p-4 sm:p-6 overflow-y-auto flex-1">
+              <Suspense fallback={<div className="py-8 text-center text-xs text-slate-500">Loading audit report...</div>}>
+                <LazyAuditLifecyclePanel
+                  summary={auditModalSummary}
+                  compact
+                  title="Register Final Audit Report (Changes & Activities)"
+                />
+              </Suspense>
             </div>
-            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex flex-wrap justify-end gap-2.5">
+            <div className="px-4 sm:px-6 py-4 pb-safe border-t border-slate-200 bg-slate-50/80 flex flex-wrap justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => {
                   setAuditModalSummary(null);
                   setAuditModalRegister(null);
                 }}
-                className="px-4 h-9 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold hover:bg-slate-50 whitespace-nowrap shrink-0"
               >
                 Close
               </button>
@@ -664,7 +893,7 @@ export default function TrainingRegisterList() {
                   await generateFinalAuditReportPdf(auditModalSummary, branding);
                   toast.success('Final Audit Report PDF downloaded');
                 }}
-                className="px-4 h-9 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 bg-sky-600 text-white rounded-lg text-xs font-semibold hover:bg-sky-700 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <History className="w-3.5 h-3.5" />
                 <span>Final Audit Report PDF</span>
@@ -675,7 +904,7 @@ export default function TrainingRegisterList() {
                     type="button"
                     disabled={downloadingId === auditModalRegister.id}
                     onClick={() => handleDownload(auditModalRegister)}
-                    className="px-4 h-9 bg-primary text-primary-foreground rounded-lg text-xs font-semibold hover:bg-primary/90 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 bg-primary text-primary-foreground rounded-lg text-xs font-semibold hover:bg-primary/90 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download PDF</span>
@@ -684,7 +913,7 @@ export default function TrainingRegisterList() {
                     type="button"
                     disabled={downloadingCombinedId === auditModalRegister.id}
                     onClick={() => handleDownloadWithAudit(auditModalRegister)}
-                    className="px-4 h-9 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="w-full sm:w-auto px-4 min-h-[44px] sm:min-h-0 sm:h-9 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     {downloadingCombinedId === auditModalRegister.id ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />

@@ -35,8 +35,30 @@
     @apply border-border;
   }
 
+  html {
+    height: 100%;
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+  }
+
   body {
+    min-height: 100dvh;
+    overflow-x: clip;
+    -webkit-tap-highlight-color: transparent;
     @apply bg-slate-50 text-slate-900 font-sans antialiased selection:bg-primary/15 selection:text-primary;
+  }
+
+  #root {
+    min-height: 100dvh;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea,
+  [role="button"] {
+    touch-action: manipulation;
   }
 
   button:not(:disabled),
@@ -61,10 +83,68 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Safe-area inset utilities for notched iPhones and gesture Android bars */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.pl-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+}
+.pr-safe {
+  padding-right: env(safe-area-inset-right, 0px);
+}
+.touch-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Cross-browser Safari webkit support for sticky & backdrop blur */
+.sticky {
+  position: -webkit-sticky;
+  position: sticky;
+}
+.backdrop-blur-xs,
+.backdrop-blur-sm {
+  -webkit-backdrop-filter: blur(4px);
+}
+
+/* Mobile & Tablet rules strictly scoped below 1024px so desktop remains untouched */
+@media (max-width: 1023px) {
+  /* Prevent iOS Safari automatic viewport zoom when focusing form fields */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  /* Keep checkboxes & radios cleanly sized and readable without iOS inner Chrome chrome */
+  select {
+    -webkit-appearance: none;
+    appearance: auto;
+  }
+}
+
+/* Lightweight mobile performance adjustments on phones (< 640px) */
+@media (max-width: 639px) {
+  .backdrop-blur-xs,
+  .backdrop-blur-sm {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .shadow-xl {
+    box-shadow: 0 8px 20px -6px rgb(15 23 42 / 0.14);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
+

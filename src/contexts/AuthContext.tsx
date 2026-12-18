@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { db } from '../firebase';
-import { doc, collection, query, where, getDocs, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { User, RoleDefinition, Permission } from '../types';
 import { firestoreService } from '../services/firestoreService';
 import { environmentService } from '../services/environmentService';
@@ -83,13 +83,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [permissions, setPermissions] = useState<Permission[]>([]);
   const [branding, setBranding] = useState<BrandingInfo>(getInitialBranding);
 
-  // Real-time synchronization of application branding strictly within this server/environment
+  // Fetch application branding once on mount (with localStorage instant hydration) rather than keeping an open snapshot listener
   useEffect(() => {
+    let active = true;
     const envId = environmentService.getEnvironmentId();
     const scopedBranding = environmentService.getScopedDocPath('settings', 'branding');
-    
-    const unsubBranding = onSnapshot(doc(db, scopedBranding.collection, scopedBranding.docId), (snap) => {
-      if (snap.exists()) {
+
+    getDoc(doc(db, scopedBranding.collection, scopedBranding.docId))
+      .then((snap) => {
+        if (!active || !snap.exists()) return;
         const data = snap.data();
         const updated: BrandingInfo = {
           appName: data.appName || 'AssessPro',
@@ -109,12 +111,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           localStorage.setItem(`assesspro_branding_${envId}`, JSON.stringify(updated));
           localStorage.setItem('assesspro_branding', JSON.stringify(updated));
         } catch {}
-      }
-    }, (err) => {
-      console.warn('Branding realtime listener warning:', err);
-    });
+      })
+      .catch((err) => {
+        console.warn('Branding fetch warning:', err);
+      });
 
-    return () => unsubBranding();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const updateBranding = async (newBranding: Partial<BrandingInfo>) => {
@@ -255,8 +259,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(userToSave);
       localStorage.setItem('assesspro_user', JSON.stringify(userToSave));
       
-      // Log login activity
-      await firestoreService.logActivity('User Login', 'Authentication', { email }, userToSave.uid, userToSave.email);
+      // Log login activity non-blocking so dashboard renders immediately
+      void firestoreService.logActivity('User Login', 'Authentication', { email }, userToSave.uid, userToSave.email);
     } catch (error: any) {
       console.error('Login error:', error);
       throw error;
@@ -266,11 +270,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
-    if (user) {
-      await firestoreService.logActivity('User Logout', 'Authentication', { email: user.email }, user.uid, user.email);
-    }
+    const currentUserSnapshot = user;
     setUser(null);
     localStorage.removeItem('assesspro_user');
+    if (currentUserSnapshot) {
+      void firestoreService.logActivity(
+        'User Logout',
+        'Authentication',
+        { email: currentUserSnapshot.email },
+        currentUserSnapshot.uid,
+        currentUserSnapshot.email
+      );
+    }
   };
 
   useEffect(() => {

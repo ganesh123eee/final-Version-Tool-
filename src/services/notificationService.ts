@@ -1,3 +1,5 @@
+import { writeBatch } from 'firebase/firestore';
+import { db } from '../firebase';
 import { firestoreService, where } from './firestoreService';
 
 export interface NotificationRecord {
@@ -30,9 +32,31 @@ export interface CreateNotificationInput {
 
 const pendingCreateKeys = new Map<string, Promise<string>>();
 
+function emitNotificationsChanged() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('assesspro:notifications-changed'));
+  }
+}
+
 export function isNotificationUnread(notification: Partial<NotificationRecord> | null | undefined): boolean {
   if (!notification) return false;
   return notification.isRead !== true && notification.read !== true;
+}
+
+async function fetchUserUnreadNotifications(userId: string): Promise<NotificationRecord[]> {
+  try {
+    const rows = await firestoreService.getCollection<NotificationRecord>('notifications', [
+      where('userId', '==', userId),
+      where('isRead', '==', false)
+    ]);
+    return rows.filter(isNotificationUnread);
+  } catch (err: any) {
+    // Fallback if composite index on (userId, isRead) isn't built yet
+    const rows = await firestoreService.getCollection<NotificationRecord>('notifications', [
+      where('userId', '==', userId)
+    ]);
+    return rows.filter(isNotificationUnread);
+  }
 }
 
 export const notificationService = {
@@ -55,13 +79,9 @@ export const notificationService = {
 
     const work = (async () => {
       try {
-        const userNotifs = await firestoreService.getCollection<NotificationRecord>('notifications', [
-          where('userId', '==', userId)
-        ]);
+        const unreadNotifs = await fetchUserUnreadNotifications(userId);
 
-        const alreadyUnread = userNotifs.find((n) => {
-          if (!isNotificationUnread(n)) return false;
-
+        const alreadyUnread = unreadNotifs.find((n) => {
           const sameType =
             (n.notificationType && n.notificationType.toLowerCase() === notificationType.toLowerCase()) ||
             n.title?.trim().toLowerCase() === input.title.trim().toLowerCase();
@@ -78,7 +98,7 @@ export const notificationService = {
         }
 
         const nowIso = new Date().toISOString();
-        return await firestoreService.createDocument('notifications', {
+        const createdId = await firestoreService.createDocument('notifications', {
           userId,
           title: input.title,
           message: input.message,
@@ -92,6 +112,8 @@ export const notificationService = {
           readBy: null,
           createdAt: nowIso
         });
+        emitNotificationsChanged();
+        return createdId;
       } finally {
         pendingCreateKeys.delete(dedupKey);
       }
@@ -110,22 +132,28 @@ export const notificationService = {
       readAt: nowIso,
       readBy: readerUid
     });
+    emitNotificationsChanged();
   },
 
   async markAllAsRead(notificationIds: string[], readerUid: string): Promise<void> {
     if (!readerUid || notificationIds.length === 0) return;
     const nowIso = new Date().toISOString();
     const uniqueIds = Array.from(new Set(notificationIds.filter(Boolean)));
-    await Promise.all(
-      uniqueIds.map((id) =>
-        firestoreService.updateDocument('notifications', id, {
+    for (let i = 0; i < uniqueIds.length; i += 450) {
+      const batch = writeBatch(db);
+      for (const id of uniqueIds.slice(i, i + 450)) {
+        batch.update(firestoreService.resolveDocRef('notifications', id), {
           read: true,
           isRead: true,
           readAt: nowIso,
-          readBy: readerUid
-        })
-      )
-    );
+          readBy: readerUid,
+          updatedAt: nowIso
+        });
+      }
+      await batch.commit();
+    }
+    firestoreService.invalidateCache('notifications');
+    emitNotificationsChanged();
   },
 
   /**
@@ -148,17 +176,14 @@ export const notificationService = {
 
     const nowIso = new Date().toISOString();
     const typeFilter = params.notificationTypes?.map((t) => t.toLowerCase());
+    let resolvedAny = false;
 
     await Promise.all(
       candidateUserIds.map(async (uid) => {
         try {
-          const userNotifs = await firestoreService.getCollection<NotificationRecord>('notifications', [
-            where('userId', '==', uid)
-          ]);
+          const unreadNotifs = await fetchUserUnreadNotifications(uid);
 
-          const matchingUnread = userNotifs.filter((n) => {
-            if (!isNotificationUnread(n)) return false;
-
+          const matchingUnread = unreadNotifs.filter((n) => {
             if (typeFilter && typeFilter.length > 0) {
               const nType = (n.notificationType || '').toLowerCase();
               const matchesType = nType ? typeFilter.includes(nType) : false;
@@ -176,21 +201,30 @@ export const notificationService = {
 
           if (matchingUnread.length === 0) return;
 
-          await Promise.all(
-            matchingUnread.map((n) =>
-              firestoreService.updateDocument('notifications', n.id, {
+          for (let i = 0; i < matchingUnread.length; i += 450) {
+            const batch = writeBatch(db);
+            for (const n of matchingUnread.slice(i, i + 450)) {
+              batch.update(firestoreService.resolveDocRef('notifications', n.id), {
                 read: true,
                 isRead: true,
                 readAt: nowIso,
                 readBy: params.resolvedBy || uid,
-                resolvedAt: nowIso
-              })
-            )
-          );
+                resolvedAt: nowIso,
+                updatedAt: nowIso
+              });
+            }
+            await batch.commit();
+          }
+          resolvedAny = true;
         } catch (err) {
           console.warn(`Failed resolving notifications for user ${uid} on record ${targetRecordId}:`, err);
         }
       })
     );
+
+    if (resolvedAny) {
+      firestoreService.invalidateCache('notifications');
+      emitNotificationsChanged();
+    }
   }
 };

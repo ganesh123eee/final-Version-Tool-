@@ -29,6 +29,7 @@ import { Template, Question, Department, TemplateVersionEntry } from '../types';
 import { cn, formatDate, formatQuestionnaireVersion } from '../lib/utils';
 import { useAuth } from '../contexts/AuthContext';
 import type { ExtractedTemplateDraft } from '../services/aiService';
+import { startPerfTimer } from '../utils/perfMonitor';
 
 interface UploadMetaState {
   fileName: string;
@@ -170,9 +171,14 @@ export default function TemplateEditor() {
 
   useEffect(() => {
     const loadData = async () => {
-      if (id) {
-        setLoading(true);
-        const data = await firestoreService.getDocument<Template>('templates', id);
+      const stopTimer = startPerfTimer('page', 'TemplateEditor');
+      if (id) setLoading(true);
+      try {
+        const [data, depts] = await Promise.all([
+          id ? firestoreService.getDocument<Template>('templates', id) : Promise.resolve(null),
+          firestoreService.getCollection<Department>('departments')
+        ]);
+        setDepartments(depts);
         if (data) {
           const normalized: Partial<Template> = {
             ...data,
@@ -185,10 +191,10 @@ export default function TemplateEditor() {
           setTemplate(normalized);
           setInitialTemplate(normalized);
         }
-        setLoading(false);
+      } finally {
+        if (id) setLoading(false);
+        stopTimer();
       }
-      const depts = await firestoreService.getCollection<Department>('departments');
-      setDepartments(depts);
     };
     loadData();
   }, [id]);
@@ -556,19 +562,19 @@ export default function TemplateEditor() {
 
   return (
     <div className="max-w-5xl mx-auto space-y-6 pb-20">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 sticky top-0 bg-slate-50/95 backdrop-blur-xs py-4 z-10 border-b border-slate-200">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative sm:sticky sm:top-0 bg-slate-50/95 backdrop-blur-xs py-3 sm:py-4 z-10 border-b border-slate-200">
+        <div className="flex items-start sm:items-center gap-3">
           <button
             type="button"
             onClick={() => navigate(backTargetUrl)}
             aria-label="Back to templates"
-            className="p-2 text-slate-600 hover:text-slate-900 hover:bg-white border border-transparent hover:border-slate-200 rounded-lg transition-colors"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-2 text-slate-600 hover:text-slate-900 hover:bg-white border border-transparent hover:border-slate-200 rounded-lg transition-colors shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900">
                 {id ? 'Edit Template' : uploadMeta ? 'Review Uploaded Questions' : 'New Assessment Template'}
               </h1>
               {formatQuestionnaireVersion(template.version) && (
@@ -580,11 +586,11 @@ export default function TemplateEditor() {
             <p className="text-sm text-slate-600 mt-0.5">Configure your assessment structure, versioning details, and questions.</p>
           </div>
         </div>
-        <div className="flex items-center gap-2.5 self-end sm:self-auto">
+        <div className="flex items-center gap-2.5 w-full sm:w-auto sm:self-auto">
           <button
             type="button"
             onClick={() => setIsPreviewOpen(true)}
-            className="inline-flex items-center gap-2 px-4 h-10 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors shadow-2xs"
+            className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-4 h-11 sm:h-10 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors shadow-2xs"
           >
             <Eye className="w-4 h-4 text-slate-500" />
             <span>Preview</span>
@@ -593,7 +599,7 @@ export default function TemplateEditor() {
             type="button"
             onClick={handleSave}
             disabled={loading}
-            className="inline-flex items-center gap-2 px-5 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 shadow-2xs"
+            className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-5 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 shadow-2xs"
           >
             {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             <span>{id ? 'Save Template' : 'Create Template'}</span>
@@ -700,7 +706,7 @@ export default function TemplateEditor() {
                     <button
                       type="button"
                       onClick={() => setIsDeptModalOpen(true)}
-                      className="w-10 h-10 flex items-center justify-center border border-slate-200 bg-white text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
+                      className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 w-11 h-11 sm:w-10 sm:h-10 flex items-center justify-center border border-slate-200 bg-white text-slate-700 rounded-lg hover:bg-slate-50 transition-colors shrink-0"
                       title="Add Department"
                       aria-label="Add Department"
                     >
@@ -728,6 +734,7 @@ export default function TemplateEditor() {
                   <input
                     id="tpl-duration"
                     type="number"
+                    inputMode="numeric"
                     value={template.duration}
                     onChange={(e) => setTemplate({ ...template, duration: parseInt(e.target.value, 10) || 0 })}
                     className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 tabular-nums outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
@@ -905,11 +912,11 @@ export default function TemplateEditor() {
                 )}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setTemplate((prev) => ({ ...prev, questions: distributeMarks(prev.questions || []) }))}
-                className="inline-flex items-center gap-2 px-3.5 h-9 bg-primary/10 text-primary border border-primary/20 rounded-lg text-sm font-medium hover:bg-primary/15 transition-colors"
+                className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-3.5 h-11 sm:h-9 bg-primary/10 text-primary border border-primary/20 rounded-lg text-sm font-medium hover:bg-primary/15 transition-colors"
                 title="Equally distribute 100 marks across all questions"
               >
                 <Sparkles className="w-4 h-4" />
@@ -918,7 +925,7 @@ export default function TemplateEditor() {
               <button
                 type="button"
                 onClick={addQuestion}
-                className="inline-flex items-center gap-2 px-3.5 h-9 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-3.5 h-11 sm:h-9 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
               >
                 <Plus className="w-4 h-4" />
                 <span>Add Question</span>
@@ -951,7 +958,7 @@ export default function TemplateEditor() {
                         value={q.type}
                         aria-label={`Question ${index + 1} type`}
                         onChange={(e) => updateQuestion(q.id, { type: e.target.value as any })}
-                        className="h-8 bg-white border border-slate-200 rounded-md px-2.5 text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        className="h-10 sm:h-8 bg-white border border-slate-200 rounded-md px-2.5 text-sm sm:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                       >
                         <option value="mcq">Multiple Choice</option>
                         <option value="multi_select">Multiple Select</option>
@@ -973,12 +980,13 @@ export default function TemplateEditor() {
                         <span className="text-xs font-medium text-slate-500">Weightage:</span>
                         <input
                           type="number"
+                          inputMode="decimal"
                           min={0}
                           max={100}
                           aria-label={`Question ${index + 1} weightage`}
                           value={q.marks}
                           onChange={(e) => updateQuestion(q.id, { marks: Math.max(0, Math.min(100, parseFloat(e.target.value) || 0)) })}
-                          className="w-16 bg-white border border-slate-200 rounded-md px-2 py-1 text-xs text-center font-semibold text-slate-800 tabular-nums outline-none focus:border-primary"
+                          className="w-16 h-9 sm:h-auto bg-white border border-slate-200 rounded-md px-2 py-1 text-sm sm:text-xs text-center font-semibold text-slate-800 tabular-nums outline-none focus:border-primary"
                         />
                         <span className="text-xs font-medium text-slate-500">%</span>
                       </div>
@@ -986,7 +994,7 @@ export default function TemplateEditor() {
                         type="button"
                         onClick={() => removeQuestion(q.id)}
                         aria-label={`Remove question ${index + 1}`}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                        className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -1044,7 +1052,7 @@ export default function TemplateEditor() {
                                   title={opt.trim() ? 'Mark as correct answer' : 'Enter option text first'}
                                   aria-label={`Mark option ${String.fromCharCode(65 + i)} as correct answer`}
                                   className={cn(
-                                    'w-7 h-7 rounded-md border flex items-center justify-center text-xs font-semibold shrink-0 transition-colors',
+                                    'w-10 h-10 sm:w-7 sm:h-7 rounded-md border flex items-center justify-center text-xs font-semibold shrink-0 transition-colors',
                                     isSelectedCorrect
                                       ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
                                       : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-emerald-400 hover:text-emerald-700 disabled:opacity-50'
@@ -1072,7 +1080,7 @@ export default function TemplateEditor() {
                                   }}
                                   placeholder={`Option ${i + 1}`}
                                   className={cn(
-                                    'flex-1 h-9 bg-white border rounded-lg px-3 text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all',
+                                    'flex-1 h-11 sm:h-9 bg-white border rounded-lg px-3 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all min-w-0',
                                     isSelectedCorrect ? 'border-emerald-300 bg-emerald-50/30' : 'border-slate-200'
                                   )}
                                 />
@@ -1090,7 +1098,7 @@ export default function TemplateEditor() {
                                       updateQuestion(q.id, updates);
                                     }}
                                     aria-label={`Remove option ${i + 1}`}
-                                    className="p-1 text-slate-400 hover:text-rose-600 rounded"
+                                    className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-400 hover:text-rose-600 rounded shrink-0"
                                   >
                                     <X className="w-3.5 h-3.5" />
                                   </button>
@@ -1112,7 +1120,7 @@ export default function TemplateEditor() {
                               type="button"
                               onClick={() => updateQuestion(q.id, { correctAnswer: val })}
                               className={cn(
-                                'px-5 h-9 rounded-lg border text-sm font-medium transition-colors',
+                                'px-5 min-h-[44px] sm:min-h-0 h-11 sm:h-9 rounded-lg border text-sm font-medium transition-colors',
                                 q.correctAnswer === val
                                   ? 'bg-primary text-primary-foreground border-primary'
                                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -1197,28 +1205,28 @@ export default function TemplateEditor() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-dept-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden pb-safe max-h-[92dvh] flex flex-col">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80 shrink-0">
               <h2 id="add-dept-title" className="text-base font-semibold text-slate-900">Add Department</h2>
               <button
                 type="button"
                 onClick={() => setIsDeptModalOpen(false)}
                 aria-label="Close add department modal"
-                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleAddDept} className="p-6 space-y-4">
+            <form onSubmit={handleAddDept} className="p-4 sm:p-6 space-y-4 overflow-y-auto">
               <div className="space-y-1.5">
                 <label htmlFor="new-dept-name" className="block text-xs font-semibold text-slate-700">Department Name</label>
                 <input
                   id="new-dept-name"
                   type="text"
                   required
-                  className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                  className="w-full h-11 sm:h-10 px-3 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                   value={newDept.name}
                   onChange={(e) => setNewDept({ ...newDept, name: e.target.value })}
                   placeholder="e.g. Engineering"
@@ -1228,7 +1236,7 @@ export default function TemplateEditor() {
                 <label htmlFor="new-dept-desc" className="block text-xs font-semibold text-slate-700">Description</label>
                 <textarea
                   id="new-dept-desc"
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 min-h-[100px]"
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 min-h-[100px]"
                   value={newDept.description}
                   onChange={(e) => setNewDept({ ...newDept, description: e.target.value })}
                   placeholder="Brief description of the department..."
@@ -1238,13 +1246,13 @@ export default function TemplateEditor() {
                 <button
                   type="button"
                   onClick={() => setIsDeptModalOpen(false)}
-                  className="px-4 h-10 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="flex-1 sm:flex-none px-4 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors flex items-center justify-center gap-2"
+                  className="flex-1 sm:flex-none px-5 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors flex items-center justify-center gap-2"
                 >
                   <span>Create Department</span>
                 </button>
@@ -1260,20 +1268,20 @@ export default function TemplateEditor() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="tpl-preview-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-3xl max-h-[90vh] rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
-              <div>
+          <div className="bg-white w-full max-w-3xl max-h-[92dvh] sm:max-h-[90vh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/80 shrink-0">
+              <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h2 id="tpl-preview-title" className="text-lg font-semibold text-slate-900">{template.name || 'Untitled Template'}</h2>
+                  <h2 id="tpl-preview-title" className="text-base sm:text-lg font-semibold text-slate-900 break-words">{template.name || 'Untitled Template'}</h2>
                   {formatQuestionnaireVersion(template.version) && (
                     <span className="px-2 py-0.5 rounded-md bg-primary/10 text-primary border border-primary/20 text-xs font-mono font-semibold">
                       {formatQuestionnaireVersion(template.version)}
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 mt-0.5">
+                <p className="text-xs text-slate-600 mt-0.5 break-words">
                   {template.skillCategory || 'No Category'} • {template.difficulty} • {template.duration} mins
                   {template.documentCode ? ` • Code: ${template.documentCode}` : ''}
                   {template.effectiveDate ? ` • Effective: ${template.effectiveDate}` : ''}
@@ -1283,13 +1291,13 @@ export default function TemplateEditor() {
                 type="button"
                 onClick={() => setIsPreviewOpen(false)}
                 aria-label="Close template preview"
-                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition-colors shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 overflow-y-auto space-y-6">
+            <div className="p-4 sm:p-6 overflow-y-auto space-y-6">
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center gap-5 text-sm">
                   <div className="flex items-center gap-2 text-slate-600">
@@ -1329,20 +1337,20 @@ export default function TemplateEditor() {
                     </div>
 
                     {(q.type === 'mcq' || q.type === 'multi_select') && q.options && (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 ml-9">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 ml-0 sm:ml-9">
                         {q.options.map((opt, i) => (
                           <div key={i} className="flex items-center gap-2 p-2.5 rounded-lg border border-slate-200 bg-white text-sm text-slate-800">
                             <span className="w-5 h-5 rounded-full border border-slate-200 bg-slate-50 flex items-center justify-center text-[10px] font-semibold text-slate-600 shrink-0">
                               {String.fromCharCode(65 + i)}
                             </span>
-                            <span>{opt || `Option ${i + 1}`}</span>
+                            <span className="break-words">{opt || `Option ${i + 1}`}</span>
                           </div>
                         ))}
                       </div>
                     )}
 
                     {q.type === 'true_false' && (
-                      <div className="flex gap-3 ml-9">
+                      <div className="flex gap-3 ml-0 sm:ml-9">
                         {['True', 'False'].map((val) => (
                           <div key={val} className="px-4 py-1.5 rounded-lg border border-slate-200 bg-white text-sm font-medium text-slate-800">
                             {val}
@@ -1352,11 +1360,11 @@ export default function TemplateEditor() {
                     )}
 
                     {q.type === 'short_answer' && (
-                      <div className="ml-9 h-10 w-full max-w-md border-b-2 border-dashed border-slate-300" />
+                      <div className="ml-0 sm:ml-9 h-10 w-full max-w-md border-b-2 border-dashed border-slate-300" />
                     )}
 
                     {q.type === 'descriptive' && (
-                      <div className="ml-9 space-y-2.5">
+                      <div className="ml-0 sm:ml-9 space-y-2.5">
                         <div className="h-4 w-full border-b border-dashed border-slate-300" />
                         <div className="h-4 w-full border-b border-dashed border-slate-300" />
                         <div className="h-4 w-3/4 border-b border-dashed border-slate-300" />
@@ -1364,7 +1372,7 @@ export default function TemplateEditor() {
                     )}
 
                     {q.type === 'file_upload' && (
-                      <div className="ml-9 p-4 border border-dashed border-slate-300 bg-white rounded-lg flex flex-col items-center gap-2 text-slate-500">
+                      <div className="ml-0 sm:ml-9 p-4 border border-dashed border-slate-300 bg-white rounded-lg flex flex-col items-center gap-2 text-slate-500">
                         <FileUp className="w-5 h-5" />
                         <span className="text-xs">File upload area</span>
                       </div>
@@ -1374,11 +1382,11 @@ export default function TemplateEditor() {
               </div>
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex justify-end">
+            <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex justify-end pb-safe shrink-0">
               <button
                 type="button"
                 onClick={() => setIsPreviewOpen(false)}
-                className="px-5 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 px-5 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
               >
                 Close Preview
               </button>

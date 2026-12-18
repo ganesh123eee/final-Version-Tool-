@@ -4,6 +4,7 @@ import { environmentService } from './environmentService';
 import { firestoreService } from './firestoreService';
 import { notificationService } from './notificationService';
 import { drawPdfBrandingHeader } from '../utils/pdfBranding';
+import { savePdfDocument } from '../utils/mobileDownload';
 import type { LifecycleReportSummary } from '../utils/auditLifecycle';
 
 export const DEFAULT_TEMPLATE_CONFIG: TrainingRegisterTemplateConfig = {
@@ -131,23 +132,23 @@ export const trainingRegisterService = {
     if (!cleanTo) {
       return { sent: false, error: 'Recipient email address is missing.' };
     }
-    try {
-      await firestoreService.createDocument('mail', {
+    void firestoreService
+      .createDocument('mail', {
         to: cleanTo,
         subject,
         html,
-        status: 'pending',
+        status: 'queued',
         sentAt: null
+      })
+      .catch((mailLogErr) => {
+        console.warn('Could not persist training register mail log:', mailLogErr);
       });
-    } catch (mailLogErr) {
-      console.warn('Could not persist training register mail log:', mailLogErr);
-    }
 
     try {
       const res = await fetch('/api/send-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: cleanTo, subject, html })
+        body: JSON.stringify({ to: cleanTo, subject, html, background: true })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
@@ -671,19 +672,29 @@ export const trainingRegisterService = {
       console.warn('Could not fetch users for employee ID resolution in PDF:', e);
     }
 
+    const usersByUid = new Map<string, UserType>();
+    const usersByEmail = new Map<string, UserType>();
+    const usersByEmpId = new Map<string, UserType>();
+    const usersByName = new Map<string, UserType>();
+    for (const u of allUsers) {
+      if (u.uid) usersByUid.set(u.uid, u);
+      if (u.email) usersByEmail.set(u.email.toLowerCase().trim(), u);
+      if (u.employeeId) usersByEmpId.set(u.employeeId, u);
+      if (u.displayName) usersByName.set(u.displayName.toLowerCase().trim(), u);
+    }
+
     // Attendees Table - only show attendees that are actually listed, with dedicated Employee ID column
     const attendeesBody: any[][] = validAttendees.map((attendee, index) => {
       const sno = String(index + 1).padStart(2, '0');
 
-      // Accurately resolve Employee ID
-      const matchedUser = allUsers.find(
-        (u) =>
-          (attendee.userId && u.uid === attendee.userId) ||
-          u.uid === attendee.employeeId ||
-          (attendee.email && u.email?.toLowerCase().trim() === attendee.email.toLowerCase().trim()) ||
-          (attendee.traineeName && u.displayName?.toLowerCase().trim() === attendee.traineeName.toLowerCase().trim()) ||
-          u.employeeId === attendee.employeeId
-      );
+      // Accurately resolve Employee ID in O(1)
+      const matchedUser =
+        (attendee.userId && usersByUid.get(attendee.userId)) ||
+        (attendee.employeeId && usersByUid.get(attendee.employeeId)) ||
+        (attendee.email && usersByEmail.get(attendee.email.toLowerCase().trim())) ||
+        (attendee.traineeName && usersByName.get(attendee.traineeName.toLowerCase().trim())) ||
+        (attendee.employeeId && usersByEmpId.get(attendee.employeeId)) ||
+        undefined;
 
       const displayEmpId =
         attendee.employeeId && !attendee.employeeId.includes('@') && attendee.employeeId.length < 25
@@ -828,11 +839,11 @@ export const trainingRegisterService = {
       await appendFinalAuditReportPagesToDoc(doc, options.lifecycleSummary, branding, {
         startOnNewPage: true
       });
-      doc.save(`Training_Register_${sanitizedTitle}_${formattedRegDate}_With_Final_Audit_Report.pdf`);
+      savePdfDocument(doc, `Training_Register_${sanitizedTitle}_${formattedRegDate}_With_Final_Audit_Report.pdf`);
       return;
     }
 
     // Filename: Training_Register_[Title]_[Date].pdf
-    doc.save(`Training_Register_${sanitizedTitle}_${formattedRegDate}.pdf`);
+    savePdfDocument(doc, `Training_Register_${sanitizedTitle}_${formattedRegDate}.pdf`);
   }
 };

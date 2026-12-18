@@ -32,6 +32,8 @@ import { trainingRegisterService, DEFAULT_TEMPLATE_CONFIG } from '../services/tr
 import { TrainingRegisterTemplateEditorModal } from '../components/TrainingRegisterTemplateEditorModal';
 import { BrandLogo } from '../components/BrandLogo';
 import { extractQuestionsFromDocument, validateQuestionDocumentFile } from '../services/aiService';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { startPerfTimer } from '../utils/perfMonitor';
 
 export default function TemplateList() {
   const { departmentId } = useParams<{ departmentId?: string }>();
@@ -72,25 +74,52 @@ export default function TemplateList() {
   }, [departmentId]);
 
   useEffect(() => {
+    let active = true;
+    const stopTimer = startPerfTimer('page', 'TemplateList');
     const loadData = async () => {
       try {
-        const [depts, regConfig] = await Promise.all([
+        const [depts, regConfig, tplData] = await Promise.all([
           firestoreService.getCollection<Department>('departments'),
-          trainingRegisterService.getTemplateConfig()
+          trainingRegisterService.getTemplateConfig(),
+          firestoreService.getCollection<Template>('templates')
         ]);
+        if (!active) return;
         setDepartments(depts);
         setTrainingConfig(regConfig);
+        setTemplates([...tplData].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
       } catch (err) {
         console.error('Failed to load data:', err);
+      } finally {
+        if (active) setLoading(false);
+        stopTimer();
       }
     };
     loadData();
 
-    const unsubscribe = firestoreService.subscribeToCollection<Template>('templates', [], (data) => {
-      setTemplates(data.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-      setLoading(false);
-    });
-    return () => unsubscribe();
+    const handleCacheUpdate = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (!detail || detail.collectionName === 'templates') {
+        if (Array.isArray(detail?.data)) {
+          setTemplates([...detail.data].sort((a: Template, b: Template) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        } else {
+          firestoreService.getCollection<Template>('templates')
+            .then((tplData) => {
+              if (active) {
+                setTemplates([...tplData].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener('assesspro:cache-updated', handleCacheUpdate);
+    window.addEventListener('assesspro:cache-invalidated', handleCacheUpdate);
+    return () => {
+      active = false;
+      window.removeEventListener('assesspro:cache-updated', handleCacheUpdate);
+      window.removeEventListener('assesspro:cache-invalidated', handleCacheUpdate);
+    };
   }, [user]);
 
   const activeDeptIds = useMemo(() => new Set(departments.map((d) => d.id)), [departments]);
@@ -128,7 +157,8 @@ export default function TemplateList() {
     );
   };
 
-  const normalizedQuery = searchTerm.trim().toLowerCase();
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 300);
+  const normalizedQuery = debouncedSearchTerm.trim().toLowerCase();
 
   const filteredTemplates = useMemo(
     () => departmentTemplates.filter((t) => matchesTemplateQuery(t, normalizedQuery)),
@@ -252,17 +282,21 @@ export default function TemplateList() {
         where('templateId', '==', id)
       ]);
 
-      for (const assign of assignments) {
-        const submissions = await firestoreService.getCollection<any>('submissions', [
-          where('assignmentId', '==', assign.id)
-        ]);
-        for (const sub of submissions) {
-          await firestoreService.deleteDocument('submissions', sub.id);
-        }
-        await firestoreService.deleteDocument('assignments', assign.id);
-      }
+      const submissionLists = await Promise.all(
+        assignments.map((assign) =>
+          firestoreService.getCollection<any>('submissions', [where('assignmentId', '==', assign.id)])
+        )
+      );
+      const submissionIds = submissionLists.flat().map((sub) => sub.id).filter(Boolean);
+      const assignmentIds = assignments.map((a) => a.id).filter(Boolean);
+
+      await Promise.all([
+        firestoreService.deleteDocumentsBatch('submissions', submissionIds),
+        firestoreService.deleteDocumentsBatch('assignments', assignmentIds)
+      ]);
 
       await firestoreService.deleteDocument('templates', id);
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
       await firestoreService.logActivity(
         'Deleted Template',
         'Templates',
@@ -298,10 +332,10 @@ export default function TemplateList() {
           <p className="text-sm text-slate-500 mt-1">Design assessment questionnaires and configure standard SOP training register specifications.</p>
         </div>
         {activeTab === 'assessments' && canManageTemplates && !departmentId && (
-          <div className="flex gap-3">
+          <div className="flex w-full sm:w-auto gap-3">
             <Link
               to="/templates/new"
-              className="h-9 inline-flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
               <span>Create Template</span>
@@ -364,19 +398,19 @@ export default function TemplateList() {
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
                 {canManageTemplates && (
                   <button
                     type="button"
                     onClick={() => setIsRegisterEditorOpen(true)}
-                    className="h-9 inline-flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
+                    className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
                   >
                     <Settings className="w-4 h-4" /> Edit Template Settings
                   </button>
                 )}
                 <Link
                   to="/training-registers"
-                  className="h-9 inline-flex items-center gap-2 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
+                  className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap"
                 >
                   <BookOpen className="w-4 h-4 text-slate-500" /> View Registers
                 </Link>
@@ -384,22 +418,22 @@ export default function TemplateList() {
             </div>
 
             {/* Template Properties Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-4 bg-slate-50/80 rounded-lg border border-slate-200/80">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3.5 sm:p-4 bg-slate-50/80 rounded-lg border border-slate-200/80 min-w-0">
                 <span className="text-[11px] uppercase tracking-wider text-slate-500 block font-semibold">Document Code</span>
-                <span className="text-base font-semibold text-slate-900 font-mono mt-1 block">{trainingConfig.documentCode}</span>
+                <span className="text-sm sm:text-base font-semibold text-slate-900 font-mono mt-1 block truncate">{trainingConfig.documentCode}</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-lg border border-slate-200/80">
+              <div className="p-3.5 sm:p-4 bg-slate-50/80 rounded-lg border border-slate-200/80 min-w-0">
                 <span className="text-[11px] uppercase tracking-wider text-slate-500 block font-semibold">Template Version</span>
-                <span className="text-base font-semibold text-slate-900 font-mono mt-1 block">{trainingConfig.version}</span>
+                <span className="text-sm sm:text-base font-semibold text-slate-900 font-mono mt-1 block truncate">{trainingConfig.version}</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-lg border border-slate-200/80">
+              <div className="p-3.5 sm:p-4 bg-slate-50/80 rounded-lg border border-slate-200/80 min-w-0">
                 <span className="text-[11px] uppercase tracking-wider text-slate-500 block font-semibold">Effective Date</span>
-                <span className="text-base font-semibold text-slate-900 font-mono tabular-nums mt-1 block">{trainingConfig.effectiveDate}</span>
+                <span className="text-sm sm:text-base font-semibold text-slate-900 font-mono tabular-nums mt-1 block truncate">{trainingConfig.effectiveDate}</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-lg border border-slate-200/80">
+              <div className="p-3.5 sm:p-4 bg-slate-50/80 rounded-lg border border-slate-200/80 min-w-0">
                 <span className="text-[11px] uppercase tracking-wider text-slate-500 block font-semibold">Confidentiality</span>
-                <span className="text-base font-semibold text-slate-900 mt-1 block">{trainingConfig.confidentialText}</span>
+                <span className="text-sm sm:text-base font-semibold text-slate-900 mt-1 block truncate">{trainingConfig.confidentialText}</span>
               </div>
             </div>
 
@@ -428,7 +462,7 @@ export default function TemplateList() {
                 </h4>
                 <div className="flex flex-wrap gap-1.5">
                   {trainingConfig.qualityTeamEmails.map((e) => (
-                    <span key={e} className="px-2.5 py-1 bg-emerald-50 text-emerald-700 text-xs font-medium rounded-full border border-emerald-200">
+                    <span key={e} className="px-2.5 py-1 bg-emerald-50 text-emerald-700 text-xs font-medium rounded-full border border-emerald-200 break-all">
                       {e}
                     </span>
                   ))}
@@ -441,7 +475,7 @@ export default function TemplateList() {
                 </h4>
                 <div className="flex flex-wrap gap-1.5">
                   {trainingConfig.itTeamEmails.map((e) => (
-                    <span key={e} className="px-2.5 py-1 bg-sky-50 text-sky-700 text-xs font-medium rounded-full border border-sky-200">
+                    <span key={e} className="px-2.5 py-1 bg-sky-50 text-sky-700 text-xs font-medium rounded-full border border-sky-200 break-all">
                       {e}
                     </span>
                   ))}
@@ -455,7 +489,7 @@ export default function TemplateList() {
                 Standard Register Header &amp; Footer Layout
               </span>
               <div className="p-4 bg-slate-50/70 border border-dashed border-slate-300 rounded-xl space-y-3 text-xs">
-                <div className="flex justify-between items-center text-slate-500">
+                <div className="flex flex-wrap justify-between items-center gap-1 text-slate-500">
                   <span className="font-semibold text-slate-800">[Company Logo - Top Left]</span>
                   <span className="text-xs">Training Register Template</span>
                 </div>
@@ -468,7 +502,7 @@ export default function TemplateList() {
                 <div className="border border-slate-200 bg-white p-2.5 text-center text-slate-500 italic rounded-lg">
                   Attendees List (S.No, Trainee Name, Date and Digital Signature)
                 </div>
-                <div className="flex justify-between items-center text-[11px] text-slate-500 font-mono pt-2 border-t border-slate-200">
+                <div className="flex flex-wrap justify-between items-center gap-1.5 text-[11px] text-slate-500 font-mono pt-2 border-t border-slate-200">
                   <span>{trainingConfig.documentCode} {trainingConfig.version} | Date: {trainingConfig.effectiveDate}</span>
                   <span className="font-semibold text-slate-700">{trainingConfig.confidentialText}</span>
                   <span>Page 1 of 1</span>
@@ -503,7 +537,7 @@ export default function TemplateList() {
               </div>
 
               {canManageTemplates && currentDepartment && (
-                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-auto shrink-0">
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -516,7 +550,7 @@ export default function TemplateList() {
                     type="button"
                     disabled={Boolean(uploadingFileName)}
                     onClick={() => fileInputRef.current?.click()}
-                    className="h-9 inline-flex items-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap"
+                    className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors shadow-2xs disabled:opacity-60 whitespace-nowrap"
                   >
                     {uploadingFileName ? (
                       <Loader2 className="w-4 h-4 animate-spin text-primary" />
@@ -527,7 +561,7 @@ export default function TemplateList() {
                   </button>
                   <Link
                     to={`/templates/new?departmentId=${encodeURIComponent(departmentId)}`}
-                    className="h-9 inline-flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
+                    className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors shadow-xs whitespace-nowrap"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Create Template</span>
@@ -554,7 +588,7 @@ export default function TemplateList() {
 
           {/* Search & Filter Bar */}
           <div className="space-y-2.5">
-            <div className="flex items-center gap-3 bg-card p-3.5 rounded-xl border border-slate-200 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3 bg-card p-3.5 rounded-xl border border-slate-200 shadow-xs">
               <div className="relative flex-1">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                 <input
@@ -565,7 +599,7 @@ export default function TemplateList() {
                       ? 'Search templates by name or category...'
                       : 'Search departments or questionnaire templates...'
                   }
-                  className="w-full h-10 pl-9 pr-4 bg-white border border-slate-300 rounded-lg text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors"
+                  className="w-full h-11 sm:h-10 pl-9 pr-4 bg-white border border-slate-300 rounded-lg text-base sm:text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                 />
@@ -575,7 +609,7 @@ export default function TemplateList() {
                 onClick={() => setShowFilters((prev) => !prev)}
                 aria-expanded={showFilters}
                 className={cn(
-                  'h-10 flex items-center gap-2 px-3.5 border rounded-lg text-sm font-medium transition-colors',
+                  'min-h-[44px] sm:min-h-0 h-11 sm:h-10 flex items-center justify-center gap-2 px-3.5 border rounded-lg text-sm font-medium transition-colors shrink-0',
                   showFilters || statusFilter !== 'all'
                     ? 'border-primary bg-primary/5 text-primary'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -596,7 +630,7 @@ export default function TemplateList() {
                       type="button"
                       onClick={() => setStatusFilter(statusOpt)}
                       className={cn(
-                        'px-3 py-1 rounded-lg text-xs font-medium border transition-colors capitalize',
+                        'min-h-[36px] sm:min-h-0 px-3 py-1.5 sm:py-1 rounded-lg text-xs font-medium border transition-colors capitalize',
                         statusFilter === statusOpt
                           ? 'bg-primary text-primary-foreground border-primary'
                           : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
@@ -638,7 +672,7 @@ export default function TemplateList() {
           )}
 
           {loading ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 animate-pulse">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 animate-pulse">
               {[1, 2, 3].map((i) => (
                 <div key={i} className="h-44 bg-card border border-slate-200 rounded-xl p-5 space-y-4">
                   <div className="flex justify-between">
@@ -652,7 +686,7 @@ export default function TemplateList() {
             </div>
           ) : !departmentId ? (
             /* Level 1: Department Cards View */
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {departmentCards.map((card) => {
                 const displayTemplates =
                   normalizedQuery || statusFilter !== 'all' ? card.matchedTemplates : card.allTemplates;
@@ -757,7 +791,7 @@ export default function TemplateList() {
             </div>
           ) : (
             /* Level 2: Templates inside Selected Department */
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredTemplates.map((template) => (
                 <div key={template.id} className="bg-card p-5 rounded-xl border border-slate-200 shadow-xs hover:border-slate-300 hover:shadow-sm transition-all group relative flex flex-col">
                   <div className="flex items-start justify-between gap-2 mb-3.5">
@@ -778,12 +812,12 @@ export default function TemplateList() {
                         </span>
                       )}
                     </div>
-                    <div className="flex gap-1">
+                    <div className="flex gap-1 shrink-0">
                       <button
                         type="button"
                         onClick={() => setPreviewTemplate(template)}
                         aria-label={`Preview ${template.name}`}
-                        className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-primary transition-colors"
+                        className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-1.5 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-primary transition-colors"
                         title="Preview Template"
                       >
                         <Eye className="w-4 h-4" />
@@ -794,7 +828,7 @@ export default function TemplateList() {
                             to={`/templates/edit/${template.id}`}
                             state={{ returnToDepartmentId: departmentId }}
                             aria-label={`Edit ${template.name}`}
-                            className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
+                            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-1.5 hover:bg-slate-100 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
                             title="Edit Template"
                           >
                             <Edit2 className="w-4 h-4" />
@@ -803,7 +837,7 @@ export default function TemplateList() {
                             type="button"
                             onClick={() => setDeleteConfirmId(template.id)}
                             aria-label={`Delete ${template.name}`}
-                            className="p-1.5 hover:bg-rose-50 rounded-lg text-slate-500 hover:text-rose-600 transition-colors"
+                            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2.5 sm:p-1.5 hover:bg-rose-50 rounded-lg text-slate-500 hover:text-rose-600 transition-colors"
                             title="Delete Template"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -847,19 +881,19 @@ export default function TemplateList() {
                       : 'Try adjusting your search query or status filter.'}
                   </p>
                   {canManageTemplates && departmentTemplates.length === 0 && (
-                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                    <div className="mt-4 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center justify-center gap-2.5 w-full sm:w-auto">
                       <button
                         type="button"
                         disabled={Boolean(uploadingFileName)}
                         onClick={() => fileInputRef.current?.click()}
-                        className="h-9 inline-flex items-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                        className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                       >
                         <FileUp className="w-4 h-4 text-primary" />
                         <span>Upload Questions</span>
                       </button>
                       <Link
                         to={`/templates/new?departmentId=${encodeURIComponent(departmentId)}`}
-                        className="h-9 inline-flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+                        className="min-h-[44px] sm:min-h-0 h-11 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
                       >
                         <Plus className="w-4 h-4" />
                         <span>Create Template</span>
@@ -877,10 +911,10 @@ export default function TemplateList() {
               role="dialog"
               aria-modal="true"
               aria-labelledby="delete-template-title"
-              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-xs p-4"
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/45 backdrop-blur-xs p-0 sm:p-4"
             >
-              <div className="bg-card w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-                <div className="p-6 text-center space-y-4">
+              <div className="bg-card w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden pb-safe">
+                <div className="p-5 sm:p-6 text-center space-y-4">
                   <div className="w-12 h-12 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-center mx-auto">
                     <Trash2 className="w-5 h-5 text-rose-600" />
                   </div>
@@ -892,14 +926,14 @@ export default function TemplateList() {
                     <button
                       type="button"
                       onClick={() => setDeleteConfirmId(null)}
-                      className="flex-1 h-9 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                      className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-9 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
                       onClick={() => handleDelete(deleteConfirmId)}
-                      className="flex-1 h-9 bg-destructive text-destructive-foreground rounded-lg text-sm font-semibold hover:bg-destructive/90 transition-colors"
+                      className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-9 bg-destructive text-destructive-foreground rounded-lg text-sm font-semibold hover:bg-destructive/90 transition-colors"
                     >
                       Delete
                     </button>
@@ -915,20 +949,20 @@ export default function TemplateList() {
               role="dialog"
               aria-modal="true"
               aria-labelledby="preview-template-title"
-              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-xs p-4"
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/45 backdrop-blur-xs p-0 sm:p-4"
             >
-              <div className="bg-card w-full max-w-3xl max-h-[90vh] rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col">
-                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h2 id="preview-template-title" className="text-lg font-semibold text-slate-900">{previewTemplate.name}</h2>
+              <div className="bg-card w-full max-w-3xl max-h-[92dvh] sm:max-h-[90vh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col">
+                <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/80 shrink-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 id="preview-template-title" className="text-base sm:text-lg font-semibold text-slate-900 break-words">{previewTemplate.name}</h2>
                       {formatQuestionnaireVersion(previewTemplate.version) && (
                         <span className="px-2 py-0.5 rounded-full bg-primary/10 border border-primary/15 text-primary text-xs font-mono font-semibold">
                           {formatQuestionnaireVersion(previewTemplate.version)}
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-slate-500 mt-0.5">
+                    <p className="text-xs text-slate-500 mt-0.5 break-words">
                       {previewTemplate.skillCategory} • {previewTemplate.difficulty} • {previewTemplate.duration} mins
                       {previewTemplate.documentCode ? ` • Code: ${previewTemplate.documentCode}` : ''}
                       {previewTemplate.effectiveDate ? ` • Effective: ${previewTemplate.effectiveDate}` : ''}
@@ -938,13 +972,13 @@ export default function TemplateList() {
                     type="button"
                     aria-label="Close preview"
                     onClick={() => setPreviewTemplate(null)}
-                    className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                    className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
                   >
                     <X className="w-5 h-5" />
                   </button>
                 </div>
 
-                <div className="p-6 sm:p-8 overflow-y-auto space-y-6">
+                <div className="p-4 sm:p-6 md:p-8 overflow-y-auto space-y-6">
                   <div className="flex items-center justify-between border-b border-slate-200 pb-4">
                     <BrandLogo
                       size="md"
@@ -992,20 +1026,20 @@ export default function TemplateList() {
                         </div>
 
                         {(q.type === 'mcq' || q.type === 'multi_select') && q.options && (
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 ml-9">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 ml-0 sm:ml-9">
                             {q.options.map((opt, i) => (
-                              <div key={i} className="flex items-center gap-2 p-2 rounded-lg border border-slate-200 bg-white text-sm text-slate-700">
-                                <span className="w-5 h-5 rounded-full border border-slate-200 flex items-center justify-center text-[10px] font-semibold text-slate-500">
+                              <div key={i} className="flex items-center gap-2 p-2.5 sm:p-2 rounded-lg border border-slate-200 bg-white text-sm text-slate-700">
+                                <span className="w-5 h-5 rounded-full border border-slate-200 flex items-center justify-center text-[10px] font-semibold text-slate-500 shrink-0">
                                   {String.fromCharCode(65 + i)}
                                 </span>
-                                {opt}
+                                <span className="break-words">{opt}</span>
                               </div>
                             ))}
                           </div>
                         )}
 
                         {q.type === 'true_false' && (
-                          <div className="flex gap-3 ml-9">
+                          <div className="flex gap-3 ml-0 sm:ml-9">
                             {['True', 'False'].map((val) => (
                               <div key={val} className="px-4 py-1.5 rounded-lg border border-slate-200 bg-white text-sm font-medium text-slate-700">
                                 {val}
@@ -1015,11 +1049,11 @@ export default function TemplateList() {
                         )}
 
                         {q.type === 'short_answer' && (
-                          <div className="ml-9 h-9 w-full max-w-md border-b border-dashed border-slate-300" />
+                          <div className="ml-0 sm:ml-9 h-9 w-full max-w-md border-b border-dashed border-slate-300" />
                         )}
 
                         {q.type === 'descriptive' && (
-                          <div className="ml-9 space-y-2">
+                          <div className="ml-0 sm:ml-9 space-y-2">
                             <div className="h-4 w-full border-b border-dashed border-slate-200" />
                             <div className="h-4 w-full border-b border-dashed border-slate-200" />
                             <div className="h-4 w-3/4 border-b border-dashed border-slate-200" />
@@ -1027,7 +1061,7 @@ export default function TemplateList() {
                         )}
 
                         {q.type === 'file_upload' && (
-                          <div className="ml-9 p-4 border border-dashed border-slate-300 rounded-xl bg-white flex flex-col items-center gap-1.5 text-slate-500">
+                          <div className="ml-0 sm:ml-9 p-4 border border-dashed border-slate-300 rounded-xl bg-white flex flex-col items-center gap-1.5 text-slate-500">
                             <FileUp className="w-5 h-5 text-slate-400" />
                             <span className="text-xs">File upload area</span>
                           </div>
@@ -1037,11 +1071,11 @@ export default function TemplateList() {
                   </div>
                 </div>
 
-                <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex justify-end">
+                <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50/80 flex justify-end pb-safe shrink-0">
                   <button
                     type="button"
                     onClick={() => setPreviewTemplate(null)}
-                    className="h-9 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-0 h-11 sm:h-9 px-5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
                   >
                     Close Preview
                   </button>

@@ -1,23 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { ShieldCheck, Mail, Lock, LogIn } from 'lucide-react';
+import { ShieldCheck, Mail, Lock, LogIn, Eye, EyeOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { BrandLogo } from './BrandLogo';
 import { environmentService } from '../services/environmentService';
+import { collection, getDocs, query, limit, setDoc, doc } from 'firebase/firestore';
+import { db } from '../firebase';
 
 export const Login: React.FC = () => {
   const { loginWithEmail, branding } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [isBootstrapping, setIsBootstrapping] = useState(false);
   const [canBootstrap, setCanBootstrap] = useState(false);
 
   useEffect(() => {
     const checkUsersExist = async () => {
       try {
-        const { collection, getDocs, query, limit } = await import('firebase/firestore');
-        const { db } = await import('../firebase');
         const usersCol = environmentService.getScopedCollectionName('users');
         const snap = await getDocs(query(collection(db, usersCol), limit(1)));
         setCanBootstrap(snap.empty);
@@ -47,9 +48,6 @@ export const Login: React.FC = () => {
   const bootstrapAdmin = async () => {
     setIsBootstrapping(true);
     try {
-      const { setDoc, doc, getDocs, collection, query, limit } = await import('firebase/firestore');
-      const { db } = await import('../firebase');
-
       const usersCol = environmentService.getScopedCollectionName('users');
       const existingSnap = await getDocs(query(collection(db, usersCol), limit(1)));
       if (!existingSnap.empty) {
@@ -85,9 +83,9 @@ export const Login: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-slate-50 bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:20px_20px] p-4 sm:p-6">
+    <div className="flex flex-col items-center justify-center min-h-dvh pt-safe pb-safe bg-slate-50 bg-[radial-gradient(#e2e8f0_1px,transparent_1px)] [background-size:20px_20px] p-4 sm:p-6">
       <div className="w-full max-w-[420px] bg-card rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-        <div className="px-6 py-7 sm:px-8 text-center bg-slate-50/70 border-b border-slate-200/80 flex flex-col items-center">
+        <div className="px-5 py-6 sm:px-8 sm:py-7 text-center bg-slate-50/70 border-b border-slate-200/80 flex flex-col items-center">
           <BrandLogo area="login" size="xl" className="mb-4 justify-center" />
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">
             {branding.appName} Portal
@@ -97,7 +95,7 @@ export const Login: React.FC = () => {
           </p>
         </div>
 
-        <div className="p-6 sm:p-8">
+        <div className="p-5 sm:p-8">
           <form onSubmit={handleEmailLogin} className="space-y-4">
             <div className="space-y-1.5">
               <label
@@ -110,9 +108,13 @@ export const Login: React.FC = () => {
               <input
                 id="login-email"
                 type="email"
+                inputMode="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 required
                 autoComplete="email"
-                className="w-full h-11 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 outline-none transition-colors focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 px-3.5 bg-white border border-slate-300 rounded-lg text-base lg:text-sm text-slate-900 placeholder:text-slate-400 outline-none transition-colors focus:border-primary focus:ring-2 focus:ring-primary/20"
                 placeholder="name@company.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -127,22 +129,32 @@ export const Login: React.FC = () => {
                 <Lock className="w-4 h-4 text-slate-400" />
                 <span>Password</span>
               </label>
-              <input
-                id="login-password"
-                type="password"
-                required
-                autoComplete="current-password"
-                className="w-full h-11 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 outline-none transition-colors focus:border-primary focus:ring-2 focus:ring-primary/20"
-                placeholder="••••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-              />
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  className="w-full h-11 pl-3.5 pr-12 bg-white border border-slate-300 rounded-lg text-base lg:text-sm text-slate-900 placeholder:text-slate-400 outline-none transition-colors focus:border-primary focus:ring-2 focus:ring-primary/20"
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg transition-colors"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <button
               type="submit"
               disabled={isSubmitting}
-              className="w-full h-11 mt-2 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 shadow-xs"
+              className="w-full min-h-[44px] h-11 mt-2 bg-primary text-primary-foreground rounded-lg text-sm font-semibold hover:bg-primary/90 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 shadow-xs"
             >
               {isSubmitting ? (
                 <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />

@@ -24,6 +24,7 @@ import { Submission, Template, Evaluation, User, Question, Assignment, Departmen
 import { cn, formatDate, formatDateTime, formatId, formatQuestionnaireVersion } from '../lib/utils';
 import { useAuth } from '../contexts/AuthContext';
 import { sanitizeReportBrandName } from '../utils/pdfBranding';
+import { startPerfTimer } from '../utils/perfMonitor';
 
 export default function EvaluationForm() {
   const { submissionId } = useParams();
@@ -70,72 +71,80 @@ export default function EvaluationForm() {
         return;
       }
 
-      const sub = await firestoreService.getDocument<Submission>('submissions', submissionId);
-      if (sub) {
-        setSubmission(sub);
+      const endPerf = startPerfTimer('page', 'EvaluationForm', { submissionId });
+      try {
+        const sub = await firestoreService.getDocument<Submission>('submissions', submissionId);
+        if (sub) {
+          setSubmission(sub);
 
-        const assign = await firestoreService.getDocument<Assignment>('assignments', sub.assignmentId);
-        if (!assign) {
-          setAccessDenied(true);
-          setLoading(false);
-          return;
+          const assign = await firestoreService.getDocument<Assignment>('assignments', sub.assignmentId);
+          if (!assign) {
+            setAccessDenied(true);
+            setLoading(false);
+            endPerf({ accessDenied: true });
+            return;
+          }
+          setAssignment(assign);
+
+          const [temp, emp, existingEval, depts, allUsers] = await Promise.all([
+            firestoreService.getDocument<Template>('templates', assign.templateId),
+            firestoreService.getDocument<User>('users', sub.employeeId),
+            firestoreService.getCollection<Evaluation>('reviews', [where('submissionId', '==', submissionId), limit(1)]),
+            firestoreService.getCollection<Department>('departments'),
+            firestoreService.getCollection<User>('users', [])
+          ]);
+
+          setAllUsersList(allUsers);
+          const revUser = allUsers.find(u => u.uid === assign.reviewerId || u.email === assign.reviewerId || u.id === assign.reviewerId) || null;
+          setAssignedReviewerUser(revUser);
+          const revDisplayName = revUser?.displayName || assign.reviewerId || 'Not specified';
+          setAssignedReviewerName(revDisplayName);
+
+          // Strictly ONLY the assigned Assessor can perform & submit this evaluation
+          const isAssigned = Boolean(
+            reviewer &&
+            assign.reviewerId &&
+            (
+              assign.reviewerId === reviewer.uid ||
+              assign.reviewerId === reviewer.email ||
+              assign.reviewerId === reviewer.id
+            )
+          );
+
+          const canViewSubmission = isAssigned || hasAdminOrQualityRole || hasPermission('evaluate_submissions') || hasPermission('view_reports');
+          if (!canViewSubmission) {
+            setAccessDenied(true);
+            setLoading(false);
+            endPerf({ accessDenied: true });
+            return;
+          }
+
+          const myEval = existingEval.find(e => e.submissionId === submissionId);
+          if (myEval) setEvaluation(myEval);
+
+          const alreadyEvaluated = sub.status === 'completed' || Boolean(myEval);
+          setCanEvaluate(isAssigned && !alreadyEvaluated);
+
+          if (alreadyEvaluated || !isAssigned) {
+            setIsReadOnly(true);
+          }
+          
+          setDepartments(depts);
+          
+          if (temp && assign.selectedQuestionIds && assign.selectedQuestionIds.length > 0) {
+            temp.questions = temp.questions.filter(q => assign.selectedQuestionIds?.includes(q.id));
+          }
+          
+          setTemplate(temp);
+          setEmployee(emp);
         }
-        setAssignment(assign);
-
-        const loadStart = performance.now();
-        const [temp, emp, existingEval, depts, allUsers] = await Promise.all([
-          firestoreService.getDocument<Template>('templates', assign.templateId),
-          firestoreService.getDocument<User>('users', sub.employeeId),
-          firestoreService.getCollection<Evaluation>('reviews', [where('submissionId', '==', submissionId), limit(1)]),
-          firestoreService.getCollection<Department>('departments'),
-          firestoreService.getCollection<User>('users', [])
-        ]);
-        console.info(`[Perf] EvaluationForm.loadData completed in ${(performance.now() - loadStart).toFixed(1)}ms`);
-
-        setAllUsersList(allUsers);
-        const revUser = allUsers.find(u => u.uid === assign.reviewerId || u.email === assign.reviewerId || u.id === assign.reviewerId) || null;
-        setAssignedReviewerUser(revUser);
-        const revDisplayName = revUser?.displayName || assign.reviewerId || 'Not specified';
-        setAssignedReviewerName(revDisplayName);
-
-        // Strictly ONLY the assigned Assessor can perform & submit this evaluation
-        const isAssigned = Boolean(
-          reviewer &&
-          assign.reviewerId &&
-          (
-            assign.reviewerId === reviewer.uid ||
-            assign.reviewerId === reviewer.email ||
-            assign.reviewerId === reviewer.id
-          )
-        );
-
-        const canViewSubmission = isAssigned || hasAdminOrQualityRole || hasPermission('evaluate_submissions') || hasPermission('view_reports');
-        if (!canViewSubmission) {
-          setAccessDenied(true);
-          setLoading(false);
-          return;
-        }
-
-        const myEval = existingEval.find(e => e.submissionId === submissionId);
-        if (myEval) setEvaluation(myEval);
-
-        const alreadyEvaluated = sub.status === 'completed' || Boolean(myEval);
-        setCanEvaluate(isAssigned && !alreadyEvaluated);
-
-        if (alreadyEvaluated || !isAssigned) {
-          setIsReadOnly(true);
-        }
-        
-        setDepartments(depts);
-        
-        if (temp && assign.selectedQuestionIds && assign.selectedQuestionIds.length > 0) {
-          temp.questions = temp.questions.filter(q => assign.selectedQuestionIds?.includes(q.id));
-        }
-        
-        setTemplate(temp);
-        setEmployee(emp);
+        endPerf();
+      } catch (err) {
+        console.error('Failed to load evaluation data:', err);
+        endPerf({ error: true });
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     };
     loadData();
   }, [submissionId, reviewer]);
@@ -411,7 +420,7 @@ export default function EvaluationForm() {
                 fetch('/api/send-email', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(emailData),
+                  body: JSON.stringify({ ...emailData, background: true }),
                   signal: controller.signal
                 })
               ]);
@@ -770,27 +779,27 @@ export default function EvaluationForm() {
   }
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 pb-20">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 sticky top-0 bg-slate-50/95 backdrop-blur-xs py-4 z-10 border-b border-slate-200">
-        <div className="flex items-center gap-3">
+    <div className="max-w-6xl mx-auto space-y-6 pb-28 sm:pb-20">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 relative sm:sticky sm:top-0 bg-slate-50/95 backdrop-blur-xs py-3 sm:py-4 z-10 border-b border-slate-200">
+        <div className="flex items-center gap-3 min-w-0">
           <button
             onClick={() => navigate('/submissions')}
             aria-label="Back to submissions"
-            className="p-2 text-slate-600 hover:text-slate-900 hover:bg-white border border-transparent hover:border-slate-200 rounded-lg transition-colors"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-slate-600 hover:text-slate-900 hover:bg-white border border-transparent hover:border-slate-200 rounded-lg transition-colors shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Evaluation: {employee?.displayName}</h1>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 mt-0.5">
-              <span className="font-medium text-slate-900">{template?.name}</span>
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 break-words">Evaluation: {employee?.displayName}</h1>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 mt-0.5">
+              <span className="font-medium text-slate-900 break-words">{template?.name}</span>
               <span>•</span>
               <span className="tabular-nums">Submitted {formatDateTime(submission?.submittedAt || '')}</span>
             </div>
           </div>
         </div>
-        <div className="flex items-center justify-between sm:justify-end gap-5">
-          <div className="text-left sm:text-right">
+        <div className="hidden sm:flex items-center justify-end gap-5 shrink-0">
+          <div className="text-right">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Current Score</p>
             <p className="text-2xl font-semibold text-primary tabular-nums">{calculatePercentage().toFixed(1)}%</p>
             <p className="text-[11px] text-slate-500 tabular-nums">({calculateCorrectCount()} / {template?.questions.length} Questions Correct)</p>
@@ -850,20 +859,20 @@ export default function EvaluationForm() {
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">Employee Answer</p>
                     {q.type === 'file_upload' ? (
                       submission?.answers[q.id] ? (
-                        <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-lg">
-                          <div className="flex items-center gap-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 bg-white border border-slate-200 rounded-lg">
+                          <div className="flex items-center gap-3 min-w-0">
                             <div className="w-9 h-9 bg-primary/10 border border-primary/15 rounded-lg flex items-center justify-center text-primary shrink-0">
                               <FileText className="w-4 h-4" />
                             </div>
-                            <div>
-                              <p className="text-sm font-medium text-slate-900 truncate max-w-[220px]">{submission.answers[q.id].name}</p>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">{submission.answers[q.id].name}</p>
                               <p className="text-[11px] text-slate-500 uppercase font-medium">Uploaded File</p>
                             </div>
                           </div>
                           <a
                             href={submission.answers[q.id].data}
                             download={submission.answers[q.id].name}
-                            className="inline-flex items-center gap-1.5 px-3.5 h-9 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition-colors"
+                            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 h-10 sm:h-9 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition-colors shrink-0"
                           >
                             <Download className="w-3.5 h-3.5" />
                             Download
@@ -888,7 +897,7 @@ export default function EvaluationForm() {
                         disabled={isReadOnly}
                         aria-pressed={evaluation.questionScores?.[q.id] === 1}
                         className={cn(
-                          "flex-1 h-10 rounded-lg border font-semibold transition-colors flex items-center justify-center gap-2 text-sm",
+                          "flex-1 min-h-[44px] h-11 sm:h-10 rounded-lg border font-semibold transition-colors flex items-center justify-center gap-2 text-sm",
                           evaluation.questionScores?.[q.id] === 1
                             ? "border-emerald-500 bg-emerald-50 text-emerald-700 ring-1 ring-emerald-500/20"
                             : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100",
@@ -904,7 +913,7 @@ export default function EvaluationForm() {
                         disabled={isReadOnly}
                         aria-pressed={evaluation.questionScores?.[q.id] === 0 && evaluation.questionScores?.hasOwnProperty(q.id)}
                         className={cn(
-                          "flex-1 h-10 rounded-lg border font-semibold transition-colors flex items-center justify-center gap-2 text-sm",
+                          "flex-1 min-h-[44px] h-11 sm:h-10 rounded-lg border font-semibold transition-colors flex items-center justify-center gap-2 text-sm",
                           evaluation.questionScores?.[q.id] === 0 && evaluation.questionScores?.hasOwnProperty(q.id)
                             ? "border-rose-500 bg-rose-50 text-rose-700 ring-1 ring-rose-500/20"
                             : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100",
@@ -1023,6 +1032,28 @@ export default function EvaluationForm() {
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Sticky Bottom Submit Review Bar on Phones (< sm) */}
+      <div className="sm:hidden fixed inset-x-0 bottom-0 z-30 bg-white/95 backdrop-blur-xs border-t border-slate-200 px-3.5 py-2.5 pb-safe flex items-center justify-between gap-3">
+        <div>
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Score ({calculateCorrectCount()}/{template?.questions.length})</p>
+          <p className="text-lg font-semibold text-primary tabular-nums">{calculatePercentage().toFixed(1)}%</p>
+        </div>
+        <button
+          onClick={handleSubmit}
+          disabled={submitting || isReadOnly || !canEvaluate}
+          className="inline-flex items-center justify-center gap-2 px-5 min-h-[44px] h-11 bg-primary text-primary-foreground rounded-xl text-sm font-semibold shadow-xs hover:bg-primary/90 transition-colors disabled:opacity-50 shrink-0"
+        >
+          {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+          <span>
+            {(submission?.status === 'completed' || Boolean(evaluation.id))
+              ? 'View Only'
+              : !canEvaluate
+                ? 'Restricted'
+                : 'Submit Review'}
+          </span>
+        </button>
       </div>
     </div>
   );

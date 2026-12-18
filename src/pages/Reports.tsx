@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue, Suspense, lazy } from 'react';
 import { 
   Download, 
   FileSpreadsheet, 
@@ -24,12 +24,19 @@ import {
 import { toast } from 'sonner';
 import { cn, formatDate, formatDateTime, formatSignatureDate, formatId, formatQuestionnaireVersion, normalizeSyMetricText } from '../lib/utils';
 import { useAuth } from '../contexts/AuthContext';
-import { firestoreService, where } from '../services/firestoreService';
+import { firestoreService, where, orderBy, limit } from '../services/firestoreService';
 import { trainingRegisterService } from '../services/trainingRegisterService';
 import { Submission, Evaluation, Template, Assignment, User as UserType, Department, TrainingRegister, AuditLog } from '../types';
 import { BrandLogo } from '../components/BrandLogo';
 import { drawPdfBrandingHeader, sanitizeReportBrandName } from '../utils/pdfBranding';
-import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { PaginationBar } from '../components/PaginationBar';
+import { startPerfTimer } from '../utils/perfMonitor';
+import { savePdfDocument, saveXlsxWorkbook } from '../utils/mobileDownload';
+import {
+  getCachedAuditLifecycleSummary,
+  setCachedAuditLifecycleSummary
+} from '../utils/auditReportCache';
 import {
   buildEvaluationReportLifecycle,
   buildTemplateLifecycle,
@@ -38,6 +45,10 @@ import {
   LifecycleReportSummary,
   matchesSubmissionOrAssignmentLog
 } from '../utils/auditLifecycle';
+
+const LazyAuditLifecyclePanel = lazy(() =>
+  import('../components/AuditLifecyclePanel').then((m) => ({ default: m.AuditLifecyclePanel }))
+);
 
 export default function Reports() {
   const { user: currentUser, branding } = useAuth();
@@ -57,6 +68,8 @@ export default function Reports() {
   const [exportingAuditPdf, setExportingAuditPdf] = useState(false);
   const [auditModalSummary, setAuditModalSummary] = useState<LifecycleReportSummary | null>(null);
   const [auditModalLoading, setAuditModalLoading] = useState(false);
+  const [mobileSummaryFiltersOpen, setMobileSummaryFiltersOpen] = useState(true);
+  const [mobileCustomFiltersOpen, setMobileCustomFiltersOpen] = useState(true);
 
   // User Summary Report State
   const [summaryUserId, setSummaryUserId] = useState<string>('all');
@@ -104,21 +117,39 @@ export default function Reports() {
     status: 'all'
   });
 
+  const [summaryPage, setSummaryPage] = useState(1);
+  const [summaryPageSize, setSummaryPageSize] = useState(25);
+  const [customPage, setCustomPage] = useState(1);
+  const [customPageSize, setCustomPageSize] = useState(25);
+
   const customResultsRef = useRef<HTMLDivElement>(null);
   const shouldScrollToCustomResultsRef = useRef(false);
-  const prevFiltersRef = useRef(filters);
+  const debouncedFilters = useDebouncedValue(filters, 300);
+  const prevFiltersRef = useRef(debouncedFilters);
 
   useEffect(() => {
     const loadFilters = async () => {
-      const [depts, temps, allUsers] = await Promise.all([
-        firestoreService.getCollection<Department>('departments'),
-        firestoreService.getCollection<Template>('templates'),
-        firestoreService.getCollection<UserType>('users')
-      ]);
-      setDepartments(depts);
-      setTemplates(temps);
-      setUsers(allUsers);
-      handleGenerateSummaryReport(allUsers, depts, temps);
+      const endPerf = startPerfTimer('page', 'Reports');
+      setSummaryLoading(true);
+      try {
+        const [depts, temps, allUsers, assigns, subs, evals] = await Promise.all([
+          firestoreService.getCollection<Department>('departments'),
+          firestoreService.getCollection<Template>('templates'),
+          firestoreService.getCollection<UserType>('users'),
+          firestoreService.getCollection<Assignment>('assignments'),
+          firestoreService.getCollection<Submission>('submissions'),
+          firestoreService.getCollection<Evaluation>('reviews')
+        ]);
+        setDepartments(depts);
+        setTemplates(temps);
+        setUsers(allUsers);
+        await handleGenerateSummaryReport(allUsers, depts, temps, assigns, subs, evals);
+        endPerf({ users: allUsers.length, submissions: subs.length });
+      } catch (err) {
+        console.error('Failed to load initial reports data:', err);
+        endPerf({ error: true });
+        setSummaryLoading(false);
+      }
     };
     loadFilters();
   }, []);
@@ -133,12 +164,12 @@ export default function Reports() {
   }, [previewData, activeReportTab]);
 
   useEffect(() => {
-    if (prevFiltersRef.current === filters) return;
-    prevFiltersRef.current = filters;
+    if (prevFiltersRef.current === debouncedFilters) return;
+    prevFiltersRef.current = debouncedFilters;
     if (activeReportTab === 'custom' && previewData !== null) {
       handleView('Custom Report');
     }
-  }, [filters]);
+  }, [debouncedFilters]);
 
   const applyFilters = (subs: Submission[], evals: Evaluation[], allUsers: UserType[], assigns: Assignment[]) => {
     let filteredSubs = [...subs];
@@ -195,7 +226,7 @@ export default function Reports() {
   };
 
   const handleView = async (reportType: string) => {
-    const t0 = performance.now();
+    const endPerf = startPerfTimer('action', `Reports.handleView(${reportType})`);
     setExporting(true);
     try {
       const [subs, evals, allUsers, depts, temps, assigns] = await Promise.all([
@@ -216,18 +247,24 @@ export default function Reports() {
         return bTs - aTs;
       });
 
+      const usersByUid = new Map(allUsers.map((u) => [u.uid, u]));
+      const deptsById = new Map(depts.map((d) => [d.id, d]));
+      const tempsById = new Map(temps.map((t) => [t.id, t]));
+      const assignsById = new Map(assigns.map((a) => [a.id, a]));
+      const evalsBySubId = new Map(filteredEvals.map((e) => [e.submissionId, e]));
+
       let data: any[] = [];
       let headers: string[] = [];
 
       if (reportType === 'Employee Report' || reportType === 'Custom Report') {
         headers = ['S.No', 'Employee ID', 'Employee Name', 'Department', 'Assessment', 'Submitted At', 'Score', 'Result', 'Reviewer', 'Actions'];
         data = filteredSubs.map((s, index) => {
-          const user = allUsers.find(u => u.uid === s.employeeId);
-          const dept = depts.find(d => d.id === user?.departmentId);
-          const evalData = filteredEvals.find(e => e.submissionId === s.id);
-          const assign = assigns.find(a => a.id === s.assignmentId);
-          const template = temps.find(t => t.id === (s.templateId || assign?.templateId));
-          const reviewer = allUsers.find(u => u.uid === evalData?.reviewerId);
+          const user = usersByUid.get(s.employeeId);
+          const dept = user?.departmentId ? deptsById.get(user.departmentId) : undefined;
+          const evalData = evalsBySubId.get(s.id);
+          const assign = assignsById.get(s.assignmentId);
+          const template = tempsById.get(s.templateId || assign?.templateId || '');
+          const reviewer = evalData?.reviewerId ? usersByUid.get(evalData.reviewerId) : undefined;
           
           return [
             index + 1,
@@ -244,13 +281,25 @@ export default function Reports() {
         });
       } else if (reportType === 'Department Report') {
         headers = ['S.No', 'Department', 'Total Assessments', 'Completed', 'Pass Rate (%)', 'Avg Score'];
+        const subsByDeptId = new Map<string, Submission[]>();
+        for (const s of filteredSubs) {
+          const dId = usersByUid.get(s.employeeId)?.departmentId;
+          if (!dId) continue;
+          const arr = subsByDeptId.get(dId);
+          if (arr) arr.push(s);
+          else subsByDeptId.set(dId, [s]);
+        }
         data = depts.map((d, index) => {
-          const deptUsers = allUsers.filter(u => u.departmentId === d.id).map(u => u.uid);
-          const deptSubs = filteredSubs.filter(s => deptUsers.includes(s.employeeId));
-          const deptEvals = filteredEvals.filter(e => deptSubs.some(s => s.id === e.submissionId));
+          const deptSubs = subsByDeptId.get(d.id) || [];
+          const deptEvals: Evaluation[] = [];
+          let completed = 0;
+          for (const s of deptSubs) {
+            if (s.status === 'completed') completed++;
+            const ev = evalsBySubId.get(s.id);
+            if (ev) deptEvals.push(ev);
+          }
           
           const total = deptSubs.length;
-          const completed = deptSubs.filter(s => s.status === 'completed').length;
           const passes = deptEvals.filter(e => e.result === 'pass').length;
           const avgScore = deptEvals.length > 0 
             ? (deptEvals.reduce((sum, e) => sum + e.finalScore, 0) / deptEvals.length).toFixed(1)
@@ -267,10 +316,27 @@ export default function Reports() {
         });
       } else if (reportType === 'Assessment Report') {
         headers = ['S.No', 'Assessment Name', 'Trainer Name', 'Difficulty', 'Total Attempts', 'Avg Score', 'Pass Rate (%)'];
+        const subsByTemplateId = new Map<string, Submission[]>();
+        for (const s of filteredSubs) {
+          const tId = assignsById.get(s.assignmentId)?.templateId || s.templateId;
+          if (!tId) continue;
+          const arr = subsByTemplateId.get(tId);
+          if (arr) arr.push(s);
+          else subsByTemplateId.set(tId, [s]);
+        }
+        const firstAssignReviewerByTemplate = new Map<string, string>();
+        for (const a of assigns) {
+          if (a.templateId && a.reviewerId && !firstAssignReviewerByTemplate.has(a.templateId)) {
+            firstAssignReviewerByTemplate.set(a.templateId, a.reviewerId);
+          }
+        }
         data = temps.map((t, index) => {
-          const templateAssigns = assigns.filter(a => a.templateId === t.id).map(a => a.id);
-          const templateSubs = filteredSubs.filter(s => templateAssigns.includes(s.assignmentId));
-          const templateEvals = filteredEvals.filter(e => templateSubs.some(s => s.id === e.submissionId));
+          const templateSubs = subsByTemplateId.get(t.id) || [];
+          const templateEvals: Evaluation[] = [];
+          for (const s of templateSubs) {
+            const ev = evalsBySubId.get(s.id);
+            if (ev) templateEvals.push(ev);
+          }
           
           const total = templateSubs.length;
           const passes = templateEvals.filter(e => e.result === 'pass').length;
@@ -278,8 +344,8 @@ export default function Reports() {
             ? (templateEvals.reduce((sum, e) => sum + e.finalScore, 0) / templateEvals.length).toFixed(1)
             : '0';
  
-          const reviewerId = templateEvals[0]?.reviewerId || (assigns.find(a => a.templateId === t.id)?.reviewerId);
-          const reviewer = allUsers.find(u => u.uid === reviewerId);
+          const reviewerId = templateEvals[0]?.reviewerId || firstAssignReviewerByTemplate.get(t.id);
+          const reviewer = reviewerId ? usersByUid.get(reviewerId) : undefined;
           const trainerName = reviewer?.displayName || 'N/A';
  
           return [
@@ -295,12 +361,23 @@ export default function Reports() {
       } else {
         headers = ['S.No', 'Reviewer', 'Pending Reviews', 'Completed Reviews', 'Avg Score Given'];
         const reviewers = allUsers.filter(u => u.role === 'reviewer' || u.role === 'hr_admin');
+        const evalsByReviewerId = new Map<string, Evaluation[]>();
+        for (const ev of filteredEvals) {
+          if (!ev.reviewerId) continue;
+          const arr = evalsByReviewerId.get(ev.reviewerId);
+          if (arr) arr.push(ev);
+          else evalsByReviewerId.set(ev.reviewerId, [ev]);
+        }
+        const pendingByReviewerId = new Map<string, number>();
+        for (const s of filteredSubs) {
+          if (s.status !== 'submitted') continue;
+          const rId = assignsById.get(s.assignmentId)?.reviewerId;
+          if (!rId) continue;
+          pendingByReviewerId.set(rId, (pendingByReviewerId.get(rId) || 0) + 1);
+        }
         data = reviewers.map((r, index) => {
-          const reviewerEvals = filteredEvals.filter(e => e.reviewerId === r.uid);
-          const pending = filteredSubs.filter(s => {
-            const assign = assigns.find(a => a.id === s.assignmentId);
-            return assign?.reviewerId === r.uid && s.status === 'submitted';
-          }).length;
+          const reviewerEvals = evalsByReviewerId.get(r.uid) || [];
+          const pending = pendingByReviewerId.get(r.uid) || 0;
  
           const avgScore = reviewerEvals.length > 0
             ? (reviewerEvals.reduce((sum, e) => sum + e.finalScore, 0) / reviewerEvals.length).toFixed(1)
@@ -316,11 +393,13 @@ export default function Reports() {
         });
       }
 
+      setCustomPage(1);
       setPreviewData({ title: reportType, headers, rows: data });
-      console.info(`[Perf] Reports.handleView(${reportType}) completed in ${(performance.now() - t0).toFixed(1)}ms`);
+      endPerf({ rows: data.length });
     } catch (error) {
       console.error('View failed:', error);
       toast.error('Failed to load report preview.');
+      endPerf({ error: true });
     } finally {
       setExporting(false);
     }
@@ -374,17 +453,24 @@ export default function Reports() {
       setSelectedIndividualReport(data);
 
       try {
-        const [logs, allUsers, tmplCfg] = await Promise.all([
-          firestoreService.getCollection<AuditLog>('auditLogs'),
-          users.length > 0 ? Promise.resolve(users) : firestoreService.getCollection<UserType>('users'),
-          trainingRegisterService.getTemplateConfig().catch(() => null)
-        ]);
-        const related = logs
-          .filter(l => matchesSubmissionOrAssignmentLog(l, submissionId, data.assignment?.id))
-          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-        setIndividualAuditLogs(related);
-        setIndividualLifecycleSummary(
-          buildEvaluationReportLifecycle({
+        const cacheKey = `assessment_report:${submissionId}`;
+        const versionKey = `${data.submission.status}:${data.evaluation?.reviewedAt || ''}`;
+        const cachedSummary = getCachedAuditLifecycleSummary(cacheKey, versionKey);
+        if (cachedSummary) {
+          setIndividualAuditLogs([]);
+          setIndividualLifecycleSummary(cachedSummary);
+        } else {
+          const entityIds = [submissionId, data.assignment?.id].filter(Boolean) as string[];
+          const [logs, allUsers, tmplCfg] = await Promise.all([
+            firestoreService.getAuditLogsForEntity<AuditLog>(entityIds),
+            users.length > 0 ? Promise.resolve(users) : firestoreService.getCollection<UserType>('users'),
+            trainingRegisterService.getTemplateConfig().catch(() => null)
+          ]);
+          const related = logs
+            .filter(l => matchesSubmissionOrAssignmentLog(l, submissionId, data.assignment?.id))
+            .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+          setIndividualAuditLogs(related);
+          const builtSummary = buildEvaluationReportLifecycle({
             submission: data.submission,
             assignment: data.assignment,
             evaluation: data.evaluation,
@@ -393,8 +479,15 @@ export default function Reports() {
             departments,
             logs: related,
             templateConfig: tmplCfg
-          })
-        );
+          });
+          setCachedAuditLifecycleSummary(
+            cacheKey,
+            versionKey,
+            builtSummary,
+            data.submission.status === 'completed'
+          );
+          setIndividualLifecycleSummary(builtSummary);
+        }
       } catch {
         setIndividualAuditLogs([]);
         setIndividualLifecycleSummary(null);
@@ -630,13 +723,16 @@ export default function Reports() {
       const templateName = (template?.name || 'Assessment').replace(/\s+/g, '_');
 
       if (withFinalAuditReport) {
+        const cacheKey = `assessment_report:${submissionId}`;
+        const versionKey = `${submission.status}:${evaluation?.reviewedAt || ''}`;
         let lifecycleSummary: LifecycleReportSummary | null =
           selectedIndividualReport?.submission?.id === submissionId && individualLifecycleSummary
             ? individualLifecycleSummary
-            : null;
+            : getCachedAuditLifecycleSummary(cacheKey, versionKey);
         if (!lifecycleSummary) {
+          const entityIds = [submissionId, assignment?.id].filter(Boolean) as string[];
           const [allLogs, allUsers, tmplCfg] = await Promise.all([
-            firestoreService.getCollection<AuditLog>('auditLogs').catch(() => [] as AuditLog[]),
+            firestoreService.getAuditLogsForEntity<AuditLog>(entityIds).catch(() => [] as AuditLog[]),
             users.length > 0 ? Promise.resolve(users) : firestoreService.getCollection<UserType>('users'),
             trainingRegisterService.getTemplateConfig().catch(() => null)
           ]);
@@ -653,15 +749,21 @@ export default function Reports() {
             logs: related,
             templateConfig: tmplCfg
           });
+          setCachedAuditLifecycleSummary(
+            cacheKey,
+            versionKey,
+            lifecycleSummary,
+            submission.status === 'completed'
+          );
         }
         const { appendFinalAuditReportPagesToDoc } = await import('../utils/finalAuditReportPdf');
         await appendFinalAuditReportPagesToDoc(doc, lifecycleSummary, branding, {
           startOnNewPage: true
         });
-        doc.save(`Report_${userName}_${templateName}_With_Final_Audit_Report.pdf`);
+        savePdfDocument(doc, `Report_${userName}_${templateName}_With_Final_Audit_Report.pdf`);
         toast.success('Document with Final Audit Report downloaded');
       } else {
-        doc.save(`Report_${userName}_${templateName}.pdf`);
+        savePdfDocument(doc, `Report_${userName}_${templateName}.pdf`);
         toast.success('Evaluation Report PDF downloaded');
       }
 
@@ -692,14 +794,13 @@ export default function Reports() {
     templateId?: string;
     employeeUid?: string;
   }): Promise<LifecycleReportSummary | null> => {
-    const [allSubs, allAssigns, allEvals, allTemps, allUsers, allDepts, allLogs, tmplCfg] = await Promise.all([
+    const [allSubs, allAssigns, allEvals, allTemps, allUsers, allDepts, tmplCfg] = await Promise.all([
       firestoreService.getCollection<Submission>('submissions'),
       firestoreService.getCollection<Assignment>('assignments'),
       firestoreService.getCollection<Evaluation>('reviews'),
       firestoreService.getCollection<Template>('templates'),
       users.length > 0 ? Promise.resolve(users) : firestoreService.getCollection<UserType>('users'),
       departments.length > 0 ? Promise.resolve(departments) : firestoreService.getCollection<Department>('departments'),
-      firestoreService.getCollection<AuditLog>('auditLogs'),
       trainingRegisterService.getTemplateConfig().catch(() => null)
     ]);
 
@@ -719,20 +820,47 @@ export default function Reports() {
     const templateId = submission?.templateId || assignment?.templateId || params.templateId;
     const template = templateId ? allTemps.find(t => t.id === templateId) || null : null;
 
+    const entityIds = [submission?.id, assignment?.id, template?.id].filter(Boolean) as string[];
+    const cacheKey = submission?.id
+      ? `assessment_report:${submission.id}`
+      : assignment?.id
+      ? `assignment:${assignment.id}`
+      : template?.id
+      ? `template:${template.id}`
+      : '';
+    const versionKey = `${submission?.status || ''}:${evaluation?.reviewedAt || ''}:${assignment?.updatedAt || ''}:${template?.updatedAt || ''}`;
+
+    if (cacheKey) {
+      const cached = getCachedAuditLifecycleSummary(cacheKey, versionKey);
+      if (cached) return cached;
+    }
+
+    const scopedLogs = entityIds.length > 0
+      ? await firestoreService.getAuditLogsForEntity<AuditLog>(entityIds)
+      : [];
+
     if (submission || assignment) {
-      return buildEvaluationReportLifecycle({
+      const built = buildEvaluationReportLifecycle({
         submission,
         assignment,
         evaluation,
         template,
         users: allUsers,
         departments: allDepts,
-        logs: allLogs,
+        logs: scopedLogs,
         templateConfig: tmplCfg
       });
+      if (cacheKey) {
+        setCachedAuditLifecycleSummary(cacheKey, versionKey, built, submission?.status === 'completed');
+      }
+      return built;
     }
     if (template) {
-      return buildTemplateLifecycle({ template, users: allUsers, logs: allLogs });
+      const built = buildTemplateLifecycle({ template, users: allUsers, logs: scopedLogs });
+      if (cacheKey) {
+        setCachedAuditLifecycleSummary(cacheKey, versionKey, built, false);
+      }
+      return built;
     }
     return null;
   };
@@ -796,9 +924,40 @@ export default function Reports() {
     allUsers?: UserType[];
     depts?: Department[];
   }): Promise<EnrichedAuditLog[]> => {
+    const scopedEntityIds = Array.from(
+      new Set([
+        ...(options.submissionIds ? Array.from(options.submissionIds) : []),
+        ...(options.assignmentIds ? Array.from(options.assignmentIds) : [])
+      ].filter(Boolean))
+    );
+
+    const fetchScopedLogs = async (): Promise<AuditLog[]> => {
+      if (scopedEntityIds.length > 0 && scopedEntityIds.length <= 40) {
+        return firestoreService.getAuditLogsForEntity<AuditLog>(scopedEntityIds);
+      }
+      if (options.userId && options.userId !== 'all') {
+        try {
+          return await firestoreService.getCollection<AuditLog>('auditLogs', [
+            where('userId', '==', options.userId),
+            orderBy('timestamp', 'desc'),
+            limit(200)
+          ]);
+        } catch {
+          return await firestoreService.getCollection<AuditLog>('auditLogs', [
+            where('userId', '==', options.userId),
+            limit(200)
+          ]);
+        }
+      }
+      return firestoreService.getCollection<AuditLog>('auditLogs', [
+        orderBy('timestamp', 'desc'),
+        limit(500)
+      ]);
+    };
+
     const [rawLogs, fetchedUsers, fetchedDepts, fetchedSubs, fetchedAssigns, fetchedEvals, fetchedTemps, fetchedRegs, tmplCfg] =
       await Promise.all([
-        firestoreService.getCollection<AuditLog>('auditLogs').catch(() => [] as AuditLog[]),
+        fetchScopedLogs().catch(() => [] as AuditLog[]),
         options.allUsers ? Promise.resolve(options.allUsers) : firestoreService.getCollection<UserType>('users'),
         options.depts ? Promise.resolve(options.depts) : firestoreService.getCollection<Department>('departments'),
         options.subs ? Promise.resolve(options.subs) : firestoreService.getCollection<Submission>('submissions'),
@@ -939,6 +1098,12 @@ export default function Reports() {
         return bTs - aTs;
       });
 
+      const usersByUid = new Map(allUsers.map((u) => [u.uid, u]));
+      const deptsById = new Map(depts.map((d) => [d.id, d]));
+      const tempsById = new Map(temps.map((t) => [t.id, t]));
+      const assignsById = new Map(assigns.map((a) => [a.id, a]));
+      const evalsBySubId = new Map(filteredEvals.map((e) => [e.submissionId, e]));
+
       let data: any[] = [];
       let headers: string[] = [];
       let filename = `${reportType.toLowerCase().replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}`;
@@ -946,12 +1111,12 @@ export default function Reports() {
       if (reportType === 'Employee Report' || reportType === 'Custom Report') {
         headers = ['S.No', 'Employee ID', 'Employee Name', 'Department', 'Assessment', 'Submitted At', 'Reviewed On', 'Score', 'Result', 'Reviewer'];
         data = filteredSubs.map((s, index) => {
-          const user = allUsers.find(u => u.uid === s.employeeId);
-          const dept = depts.find(d => d.id === user?.departmentId);
-          const evalData = filteredEvals.find(e => e.submissionId === s.id);
-          const assign = assigns.find(a => a.id === s.assignmentId);
-          const template = temps.find(t => t.id === (s.templateId || assign?.templateId));
-          const reviewer = allUsers.find(u => u.uid === evalData?.reviewerId);
+          const user = usersByUid.get(s.employeeId);
+          const dept = user?.departmentId ? deptsById.get(user.departmentId) : undefined;
+          const evalData = evalsBySubId.get(s.id);
+          const assign = assignsById.get(s.assignmentId);
+          const template = tempsById.get(s.templateId || assign?.templateId || '');
+          const reviewer = evalData?.reviewerId ? usersByUid.get(evalData.reviewerId) : undefined;
           
           const baseAssessmentName = template?.name || 'Unknown';
           return [
@@ -969,13 +1134,25 @@ export default function Reports() {
         });
       } else if (reportType === 'Department Report') {
         headers = ['S.No', 'Department', 'Total Assessments', 'Completed', 'Pass Rate (%)', 'Avg Score'];
+        const subsByDeptId = new Map<string, Submission[]>();
+        for (const s of filteredSubs) {
+          const dId = usersByUid.get(s.employeeId)?.departmentId;
+          if (!dId) continue;
+          const arr = subsByDeptId.get(dId);
+          if (arr) arr.push(s);
+          else subsByDeptId.set(dId, [s]);
+        }
         data = depts.map((d, index) => {
-          const deptUsers = allUsers.filter(u => u.departmentId === d.id).map(u => u.uid);
-          const deptSubs = filteredSubs.filter(s => deptUsers.includes(s.employeeId));
-          const deptEvals = filteredEvals.filter(e => deptSubs.some(s => s.id === e.submissionId));
+          const deptSubs = subsByDeptId.get(d.id) || [];
+          const deptEvals: Evaluation[] = [];
+          let completed = 0;
+          for (const s of deptSubs) {
+            if (s.status === 'completed') completed++;
+            const ev = evalsBySubId.get(s.id);
+            if (ev) deptEvals.push(ev);
+          }
           
           const total = deptSubs.length;
-          const completed = deptSubs.filter(s => s.status === 'completed').length;
           const passes = deptEvals.filter(e => e.result === 'pass').length;
           const avgScore = deptEvals.length > 0 
             ? (deptEvals.reduce((sum, e) => sum + e.finalScore, 0) / deptEvals.length).toFixed(1)
@@ -992,10 +1169,27 @@ export default function Reports() {
         });
       } else if (reportType === 'Assessment Report') {
         headers = ['S.No', 'Assessment Name', 'Trainer Name', 'Difficulty', 'Total Attempts', 'Avg Score', 'Pass Rate (%)'];
+        const subsByTemplateId = new Map<string, Submission[]>();
+        for (const s of filteredSubs) {
+          const tId = assignsById.get(s.assignmentId)?.templateId || s.templateId;
+          if (!tId) continue;
+          const arr = subsByTemplateId.get(tId);
+          if (arr) arr.push(s);
+          else subsByTemplateId.set(tId, [s]);
+        }
+        const firstAssignReviewerByTemplate = new Map<string, string>();
+        for (const a of assigns) {
+          if (a.templateId && a.reviewerId && !firstAssignReviewerByTemplate.has(a.templateId)) {
+            firstAssignReviewerByTemplate.set(a.templateId, a.reviewerId);
+          }
+        }
         data = temps.map((t, index) => {
-          const templateAssigns = assigns.filter(a => a.templateId === t.id).map(a => a.id);
-          const templateSubs = filteredSubs.filter(s => templateAssigns.includes(s.assignmentId));
-          const templateEvals = filteredEvals.filter(e => templateSubs.some(s => s.id === e.submissionId));
+          const templateSubs = subsByTemplateId.get(t.id) || [];
+          const templateEvals: Evaluation[] = [];
+          for (const s of templateSubs) {
+            const ev = evalsBySubId.get(s.id);
+            if (ev) templateEvals.push(ev);
+          }
           
           const total = templateSubs.length;
           const passes = templateEvals.filter(e => e.result === 'pass').length;
@@ -1003,8 +1197,8 @@ export default function Reports() {
             ? (templateEvals.reduce((sum, e) => sum + e.finalScore, 0) / templateEvals.length).toFixed(1)
             : '0';
  
-          const reviewerId = templateEvals[0]?.reviewerId || (assigns.find(a => a.templateId === t.id)?.reviewerId);
-          const reviewer = allUsers.find(u => u.uid === reviewerId);
+          const reviewerId = templateEvals[0]?.reviewerId || firstAssignReviewerByTemplate.get(t.id);
+          const reviewer = reviewerId ? usersByUid.get(reviewerId) : undefined;
           const trainerName = reviewer?.displayName || 'N/A';
  
           return [
@@ -1021,12 +1215,23 @@ export default function Reports() {
         // Fallback for Reviewer Report
         headers = ['S.No', 'Reviewer', 'Pending Reviews', 'Completed Reviews', 'Avg Score Given'];
         const reviewers = allUsers.filter(u => u.role === 'reviewer' || u.role === 'hr_admin');
+        const evalsByReviewerId = new Map<string, Evaluation[]>();
+        for (const ev of filteredEvals) {
+          if (!ev.reviewerId) continue;
+          const arr = evalsByReviewerId.get(ev.reviewerId);
+          if (arr) arr.push(ev);
+          else evalsByReviewerId.set(ev.reviewerId, [ev]);
+        }
+        const pendingByReviewerId = new Map<string, number>();
+        for (const s of filteredSubs) {
+          if (s.status !== 'submitted') continue;
+          const rId = assignsById.get(s.assignmentId)?.reviewerId;
+          if (!rId) continue;
+          pendingByReviewerId.set(rId, (pendingByReviewerId.get(rId) || 0) + 1);
+        }
         data = reviewers.map((r, index) => {
-          const reviewerEvals = filteredEvals.filter(e => e.reviewerId === r.uid);
-          const pending = filteredSubs.filter(s => {
-            const assign = assigns.find(a => a.id === s.assignmentId);
-            return assign?.reviewerId === r.uid && s.status === 'submitted';
-          }).length;
+          const reviewerEvals = evalsByReviewerId.get(r.uid) || [];
+          const pending = pendingByReviewerId.get(r.uid) || 0;
  
           const avgScore = reviewerEvals.length > 0
             ? (reviewerEvals.reduce((sum, e) => sum + e.finalScore, 0) / reviewerEvals.length).toFixed(1)
@@ -1055,7 +1260,7 @@ export default function Reports() {
         const ws = XLSX.utils.aoa_to_sheet(wsData);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Report');
-        XLSX.writeFile(wb, `${filename}.xlsx`);
+        saveXlsxWorkbook(XLSX, wb, `${filename}.xlsx`);
       } else {
         const [{ jsPDF }, { default: autoTable }] = await Promise.all([
           import('jspdf'),
@@ -1110,10 +1315,10 @@ export default function Reports() {
             startOnNewPage: true,
             status: `${relatedLogs.length} Audited Event${relatedLogs.length === 1 ? '' : 's'}`
           });
-          doc.save(`${filename}_with_final_audit_report.pdf`);
+          savePdfDocument(doc, `${filename}_with_final_audit_report.pdf`);
           toast.success('Document with Final Audit Report downloaded');
         } else {
-          doc.save(`${filename}.pdf`);
+          savePdfDocument(doc, `${filename}.pdf`);
           toast.success(`${reportType} PDF downloaded`);
         }
       }
@@ -1135,9 +1340,12 @@ export default function Reports() {
   const handleGenerateSummaryReport = async (
     overrideUsers?: UserType[],
     overrideDepts?: Department[],
-    overrideTemps?: Template[]
+    overrideTemps?: Template[],
+    overrideAssigns?: Assignment[],
+    overrideSubs?: Submission[],
+    overrideEvals?: Evaluation[]
   ) => {
-    const t0 = performance.now();
+    const endPerf = startPerfTimer('action', 'Reports.handleGenerateSummaryReport');
     setSummaryLoading(true);
     try {
       // Exclusively query assessment records; ignore training registers
@@ -1145,14 +1353,43 @@ export default function Reports() {
         overrideUsers ? Promise.resolve(overrideUsers) : firestoreService.getCollection<UserType>('users'),
         overrideDepts ? Promise.resolve(overrideDepts) : firestoreService.getCollection<Department>('departments'),
         overrideTemps ? Promise.resolve(overrideTemps) : firestoreService.getCollection<Template>('templates'),
-        firestoreService.getCollection<Assignment>('assignments'),
-        firestoreService.getCollection<Submission>('submissions'),
-        firestoreService.getCollection<Evaluation>('reviews')
+        overrideAssigns ? Promise.resolve(overrideAssigns) : firestoreService.getCollection<Assignment>('assignments'),
+        overrideSubs ? Promise.resolve(overrideSubs) : firestoreService.getCollection<Submission>('submissions'),
+        overrideEvals ? Promise.resolve(overrideEvals) : firestoreService.getCollection<Evaluation>('reviews')
       ]);
 
-      const selectedUser = summaryUserId !== 'all' ? allUsers.find(u => u.uid === summaryUserId) : null;
+      const usersByUid = new Map(allUsers.map((u) => [u.uid, u]));
+      const deptsById = new Map(depts.map((d) => [d.id, d]));
+      const tempsById = new Map(temps.map((t) => [t.id, t]));
+      const evalsBySubId = new Map(evals.map((e) => [e.submissionId, e]));
+      const subsByAssignAndEmp = new Map<string, Submission>();
+      for (const s of subs) {
+        subsByAssignAndEmp.set(`${s.assignmentId}:${s.employeeId}`, s);
+      }
+
+      const selectedUser = summaryUserId !== 'all' ? usersByUid.get(summaryUserId) || null : null;
       const targetUsers = selectedUser ? [selectedUser] : allUsers.filter(u => u.status === 'active' || !u.status);
-      const userDept = depts.find(d => d.id === selectedUser?.departmentId);
+      const userDept = selectedUser?.departmentId ? deptsById.get(selectedUser.departmentId) : undefined;
+
+      // Index assignments by target user/department for O(1) lookup
+      const assignsByUserTarget = new Map<string, Set<Assignment>>();
+      const assignsByDeptTarget = new Map<string, Set<Assignment>>();
+      for (const a of assigns) {
+        if (!Array.isArray(a.targetIds)) continue;
+        if (a.type === 'department') {
+          for (const dId of a.targetIds) {
+            let set = assignsByDeptTarget.get(dId);
+            if (!set) { set = new Set(); assignsByDeptTarget.set(dId, set); }
+            set.add(a);
+          }
+        } else {
+          for (const uId of a.targetIds) {
+            let set = assignsByUserTarget.get(uId);
+            if (!set) { set = new Set(); assignsByUserTarget.set(uId, set); }
+            set.add(a);
+          }
+        }
+      }
 
       // Date filtering calculation
       let filterStartDate: Date | null = null;
@@ -1211,21 +1448,22 @@ export default function Reports() {
 
       for (const u of targetUsers) {
         // Exclusively process Assessment Assignments for this employee
-        const userAssigns = assigns.filter(a => {
-          if (a.type === 'individual' && a.targetIds?.includes(u.uid)) return true;
-          if (a.type === 'department' && u.departmentId && a.targetIds?.includes(u.departmentId)) return true;
-          if (a.targetIds?.includes(u.uid)) return true;
-          return false;
-        });
+        const userAssignSet = new Set<Assignment>();
+        const direct = assignsByUserTarget.get(u.uid);
+        if (direct) direct.forEach((a) => userAssignSet.add(a));
+        if (u.departmentId) {
+          const deptSet = assignsByDeptTarget.get(u.departmentId);
+          if (deptSet) deptSet.forEach((a) => userAssignSet.add(a));
+        }
 
-        for (const assign of userAssigns) {
+        for (const assign of userAssignSet) {
           if (!isDateInRange(assign.createdAt || assign.startDate)) continue;
 
           totalAssigned++;
-          const template = temps.find(t => t.id === assign.templateId);
-          const reviewer = allUsers.find(ru => ru.uid === assign.reviewerId);
-          const userSub = subs.find(s => s.assignmentId === assign.id && s.employeeId === u.uid);
-          const evaluation = userSub ? evals.find(e => e.submissionId === userSub.id) : null;
+          const template = tempsById.get(assign.templateId);
+          const reviewer = assign.reviewerId ? usersByUid.get(assign.reviewerId) : undefined;
+          const userSub = subsByAssignAndEmp.get(`${assign.id}:${u.uid}`);
+          const evaluation = userSub ? evalsBySubId.get(userSub.id) : null;
 
           let status: 'Pass' | 'Fail' | 'Pending Review' | 'In Progress' | 'Not Started' = 'Not Started';
           let scoreStr = '-';
@@ -1295,6 +1533,7 @@ export default function Reports() {
 
       const passRate = totalCompleted > 0 ? ((totalPass / totalCompleted) * 100).toFixed(1) : '0';
 
+      setSummaryPage(1);
       setSummaryReportData({
         userName: selectedUser ? selectedUser.displayName : 'All Employees (Organization-wide)',
         employeeId: selectedUser?.employeeId || (selectedUser ? 'N/A' : 'ALL'),
@@ -1308,10 +1547,11 @@ export default function Reports() {
         passRate,
         items
       });
-      console.info(`[Perf] Reports.handleGenerateSummaryReport (${items.length} rows) completed in ${(performance.now() - t0).toFixed(1)}ms`);
+      endPerf({ rows: items.length });
     } catch (err) {
       console.error('Failed to generate summary report:', err);
       toast.error('Failed to load user summary report.');
+      endPerf({ error: true });
     } finally {
       setSummaryLoading(false);
     }
@@ -1360,7 +1600,7 @@ export default function Reports() {
         const ws = XLSX.utils.aoa_to_sheet(wsData);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Summary');
-        XLSX.writeFile(wb, `${filename}.xlsx`);
+        saveXlsxWorkbook(XLSX, wb, `${filename}.xlsx`);
         toast.success('Summary report exported to Excel');
       } else {
         const [{ jsPDF }, { default: autoTable }] = await Promise.all([
@@ -1435,10 +1675,10 @@ export default function Reports() {
               status: `${relatedLogs.length} Audited Event${relatedLogs.length === 1 ? '' : 's'}`
             }
           );
-          doc.save(`${filename}_With_Final_Audit_Report.pdf`);
+          savePdfDocument(doc, `${filename}_With_Final_Audit_Report.pdf`);
           toast.success('Document with Final Audit Report exported');
         } else {
-          doc.save(`${filename}.pdf`);
+          savePdfDocument(doc, `${filename}.pdf`);
           toast.success('Summary report exported to PDF');
         }
       }
@@ -1467,6 +1707,22 @@ export default function Reports() {
       u.employeeId?.toLowerCase().includes(q)
     );
   }, [users, deferredSummaryUserFilter]);
+
+  const paginatedSummaryItems = useMemo(() => {
+    const items = summaryReportData?.items || [];
+    const totalPages = Math.max(1, Math.ceil(items.length / summaryPageSize));
+    const safePage = Math.min(Math.max(1, summaryPage), totalPages);
+    const start = (safePage - 1) * summaryPageSize;
+    return items.slice(start, start + summaryPageSize);
+  }, [summaryReportData?.items, summaryPage, summaryPageSize]);
+
+  const paginatedPreviewRows = useMemo(() => {
+    const rows = previewData?.rows || [];
+    const totalPages = Math.max(1, Math.ceil(rows.length / customPageSize));
+    const safePage = Math.min(Math.max(1, customPage), totalPages);
+    const start = (safePage - 1) * customPageSize;
+    return rows.slice(start, start + customPageSize);
+  }, [previewData?.rows, customPage, customPageSize]);
 
   return (
     <div className="space-y-6">
@@ -1519,7 +1775,7 @@ export default function Reports() {
       {activeReportTab === 'summary' ? (
         <div className="space-y-6">
           {/* Controls: User selection, date filter, search button, export buttons */}
-          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-4 sm:p-6">
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-5 border-b border-slate-200">
               <div>
                 <h3 className="font-semibold text-base text-slate-900 flex items-center gap-2">
@@ -1530,12 +1786,12 @@ export default function Reports() {
                   Assessment records only. Search and click <strong className="text-slate-900 font-semibold">View Report</strong> to review before selecting download format.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto">
                 <button 
                   type="button"
                   onClick={() => handleGenerateSummaryReport()}
                   disabled={summaryLoading}
-                  className="h-9 px-3.5 bg-white text-slate-700 border border-slate-200 rounded-lg text-xs font-medium hover:bg-slate-50 transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                  className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-white text-slate-700 border border-slate-200 rounded-lg text-xs font-medium hover:bg-slate-50 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
                   title="Search employee assessment records"
                 >
                   <Search className="w-3.5 h-3.5 text-primary" />
@@ -1545,7 +1801,7 @@ export default function Reports() {
                   type="button"
                   onClick={() => handleGenerateSummaryReport()}
                   disabled={summaryLoading}
-                  className="h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                  className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
                   title="View report details"
                 >
                   {summaryLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
@@ -1554,13 +1810,13 @@ export default function Reports() {
                 
                 <div className="h-6 w-px bg-slate-200 hidden sm:block mx-0.5" />
                 
-                <div className="flex flex-wrap items-center gap-1.5 bg-slate-50 p-1 rounded-lg border border-slate-200">
+                <div className="w-full sm:w-auto grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 bg-slate-50 p-1.5 sm:p-1 rounded-lg border border-slate-200">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-1.5 hidden md:inline">Download:</span>
                   <button 
                     type="button"
                     onClick={() => handleExportSummary('excel')}
                     disabled={!summaryReportData || summaryLoading}
-                    className="h-8 px-2.5 bg-emerald-600 text-white rounded-md text-xs font-medium hover:bg-emerald-700 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    className="min-h-[40px] sm:min-h-0 sm:h-8 px-2.5 bg-emerald-600 text-white rounded-md text-xs font-medium hover:bg-emerald-700 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                     title={summaryReportData ? "Download Excel format" : "Search and click View Report first"}
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -1570,17 +1826,17 @@ export default function Reports() {
                     type="button"
                     onClick={handleDownloadSummaryAuditPdf}
                     disabled={!summaryReportData || summaryLoading || exportingAuditPdf}
-                    className="h-8 px-2.5 bg-sky-600 text-white rounded-md text-xs font-medium hover:bg-sky-700 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    className="min-h-[40px] sm:min-h-0 sm:h-8 px-2.5 bg-sky-600 text-white rounded-md text-xs font-medium hover:bg-sky-700 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                     title={summaryReportData ? "Download Final Audit Report PDF" : "Search and click View Report first"}
                   >
-                    <History className="w-3.5 h-3.5" />
-                    <span>Final Audit Report PDF</span>
+                    <History className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Final Audit PDF</span>
                   </button>
                   <button 
                     type="button"
                     onClick={() => handleExportSummary('pdf', false)}
                     disabled={!summaryReportData || summaryLoading}
-                    className="h-8 px-2.5 bg-blue-600 text-white rounded-md text-xs font-medium hover:bg-blue-700 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    className="min-h-[40px] sm:min-h-0 sm:h-8 px-2.5 bg-blue-600 text-white rounded-md text-xs font-medium hover:bg-blue-700 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                     title={summaryReportData ? "Download PDF format" : "Search and click View Report first"}
                   >
                     <FileText className="w-3.5 h-3.5" />
@@ -1590,17 +1846,32 @@ export default function Reports() {
                     type="button"
                     onClick={() => handleExportSummary('pdf', true)}
                     disabled={!summaryReportData || summaryLoading || exporting}
-                    className="h-8 px-2.5 bg-indigo-600 text-white rounded-md text-xs font-medium hover:bg-indigo-700 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    className="col-span-2 sm:col-span-1 min-h-[40px] sm:min-h-0 sm:h-8 px-2.5 bg-indigo-600 text-white rounded-md text-xs font-medium hover:bg-indigo-700 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                     title={summaryReportData ? "Download Document with Final Audit Report PDF" : "Search and click View Report first"}
                   >
-                    <FileCheck2 className="w-3.5 h-3.5" />
-                    <span>Document + Final Audit Report</span>
+                    <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Document + Final Audit Report</span>
                   </button>
                 </div>
               </div>
             </div>
 
-            <div className="pt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* Mobile Filter Accordion Toggle */}
+            <div className="md:hidden pt-3">
+              <button
+                type="button"
+                onClick={() => setMobileSummaryFiltersOpen((prev) => !prev)}
+                className="w-full min-h-[44px] px-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Filter className="w-4 h-4 text-primary" />
+                  <span>Filters</span>
+                </span>
+                <span>{mobileSummaryFiltersOpen ? 'Hide' : 'Show'}</span>
+              </button>
+            </div>
+
+            <div className={cn('pt-5 grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4', mobileSummaryFiltersOpen ? 'grid' : 'hidden md:grid')}>
               {/* Employee Selection */}
               <div className="space-y-1.5 lg:col-span-2">
                 <label htmlFor="summary-employee-select" className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center justify-between">
@@ -1624,14 +1895,14 @@ export default function Reports() {
                       value={summaryUserFilterText}
                       onChange={(e) => setSummaryUserFilterText(e.target.value)}
                       placeholder="Search employee name/ID..."
-                      className="w-full h-10 pl-8 pr-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                      className="w-full h-11 md:h-10 pl-8 pr-3 bg-white border border-slate-200 rounded-lg text-base md:text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                     />
                   </div>
                   <select
                     id="summary-employee-select"
                     value={summaryUserId}
                     onChange={(e) => setSummaryUserId(e.target.value)}
-                    className="w-full sm:w-1/2 h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                    className="w-full sm:w-1/2 h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                   >
                     <option value="all">All Employees (Organization-wide)</option>
                     {filteredUsersForSummary.map((u) => (
@@ -1650,7 +1921,7 @@ export default function Reports() {
                   id="summary-date-filter"
                   value={summaryDateRange}
                   onChange={e => setSummaryDateRange(e.target.value)}
-                  className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                  className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
                 >
                   <option value="all">All Time</option>
                   <option value="30">Last 30 Days</option>
@@ -1661,7 +1932,7 @@ export default function Reports() {
               </div>
 
               {summaryDateRange === 'custom' && (
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div className="space-y-1.5">
                     <label htmlFor="summary-start-date" className="text-xs font-semibold uppercase tracking-wider text-slate-500">From</label>
                     <input 
@@ -1669,7 +1940,7 @@ export default function Reports() {
                       type="date"
                       value={summaryStartDate}
                       onChange={e => setSummaryStartDate(e.target.value)}
-                      className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
+                      className="w-full h-11 md:h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-sm md:text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -1679,7 +1950,7 @@ export default function Reports() {
                       type="date"
                       value={summaryEndDate}
                       onChange={e => setSummaryEndDate(e.target.value)}
-                      className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
+                      className="w-full h-11 md:h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-sm md:text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
                     />
                   </div>
                 </div>
@@ -1691,38 +1962,38 @@ export default function Reports() {
           {summaryReportData && (
             <div className="space-y-6">
               {/* Selected User Banner */}
-              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
+              <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
                   <div className="w-10 h-10 rounded-full bg-blue-50 border border-blue-200 text-primary font-semibold flex items-center justify-center shrink-0">
                     <User className="w-5 h-5" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="font-semibold text-slate-900 text-base flex items-center gap-2 flex-wrap">
-                      <span>{summaryReportData.userName}</span>
+                      <span className="break-words">{summaryReportData.userName}</span>
                       {summaryReportData.employeeId && summaryReportData.employeeId !== 'ALL' && (
                         <span className="text-xs px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700 font-mono font-medium tabular-nums">
                           ID: {summaryReportData.employeeId}
                         </span>
                       )}
                     </h4>
-                    <p className="text-xs text-slate-500 mt-0.5">
+                    <p className="text-xs text-slate-500 mt-0.5 break-all">
                       {summaryReportData.departmentName} • {summaryReportData.email}
                     </p>
                   </div>
                 </div>
-                <div className="text-right">
+                <div className="text-left sm:text-right pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
                   <p className="text-xs text-slate-500 font-medium">Overall Pass Rate</p>
                   <p className="text-xl font-semibold text-slate-900 tabular-nums">{summaryReportData.passRate}%</p>
                 </div>
               </div>
 
               {/* 5 Distinct Metric Cards */}
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
                 {/* 1. Total Assigned */}
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Total Assigned</span>
-                    <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center">
+                    <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center shrink-0">
                       <ClipboardList className="w-4 h-4" />
                     </div>
                   </div>
@@ -1738,7 +2009,7 @@ export default function Reports() {
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Completed</span>
-                    <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center">
+                    <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0">
                       <CheckCircle2 className="w-4 h-4" />
                     </div>
                   </div>
@@ -1754,7 +2025,7 @@ export default function Reports() {
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Passed</span>
-                    <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
+                    <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
                       <Award className="w-4 h-4" />
                     </div>
                   </div>
@@ -1770,7 +2041,7 @@ export default function Reports() {
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Failed</span>
-                    <div className="w-8 h-8 rounded-lg bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center">
+                    <div className="w-8 h-8 rounded-lg bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0">
                       <XCircle className="w-4 h-4" />
                     </div>
                   </div>
@@ -1786,7 +2057,7 @@ export default function Reports() {
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs col-span-2 md:col-span-1">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Pending</span>
-                    <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center">
+                    <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center shrink-0">
                       <Clock className="w-4 h-4" />
                     </div>
                   </div>
@@ -1802,16 +2073,143 @@ export default function Reports() {
               {/* Detailed Breakdown List Table */}
               <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
                 <div className="p-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
-                  <h4 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
+                  <h4 className="font-semibold text-sm text-slate-900 flex items-center gap-2 flex-wrap">
                     <ClipboardList className="w-4 h-4 text-primary" />
-                    Employee Assessment Records
+                    <span>Employee Assessment Records</span>
                     <span className="text-xs font-medium text-slate-600 px-2.5 py-0.5 bg-white border border-slate-200 rounded-full tabular-nums">
                       {summaryReportData.items.length} records
                     </span>
                   </h4>
                 </div>
 
-                <div className="overflow-x-auto max-h-[65vh]">
+                {/* Mobile Stacked Cards (< md) */}
+                <div className="md:hidden divide-y divide-slate-100">
+                  {summaryReportData.items.length > 0 ? (
+                    paginatedSummaryItems.map((item, idx) => (
+                      <div key={`${item.assignmentId || idx}-${item.employeeUid || item.sNo}`} className="p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            {summaryUserId === 'all' && item.employeeName && (
+                              <p className="text-xs font-semibold text-primary truncate">{item.employeeName}</p>
+                            )}
+                            <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                              <p className="text-sm font-semibold text-slate-900 break-words">
+                                {item.sNo}. {item.title}
+                              </p>
+                              {item.isReassessment && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                                  Re-Assessment
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <span
+                            className={cn(
+                              'px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide border shrink-0',
+                              item.status === 'Pass' && 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                              item.status === 'Fail' && 'bg-rose-50 text-rose-700 border-rose-200',
+                              item.status === 'Pending Review' && 'bg-amber-50 text-amber-700 border-amber-200',
+                              item.status === 'In Progress' && 'bg-blue-50 text-blue-700 border-blue-200',
+                              item.status === 'Not Started' && 'bg-slate-50 text-slate-700 border-slate-200'
+                            )}
+                          >
+                            {item.status}
+                          </span>
+                        </div>
+
+                        <div className="bg-slate-50/80 border border-slate-200/70 rounded-lg p-3 grid grid-cols-2 gap-2.5 text-xs">
+                          <div>
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Assigned / Completed</p>
+                            <p className="font-mono text-slate-700 tabular-nums mt-0.5">{item.assignedDate}</p>
+                            <p className="font-mono text-slate-500 tabular-nums">{item.completedDate}</p>
+                          </div>
+                          <div>
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Score &amp; Reviewer</p>
+                            <p className="font-semibold font-mono text-slate-900 tabular-nums mt-0.5">{item.score}</p>
+                            <p className="text-slate-600 truncate">{item.reviewer}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => item.submissionId && viewIndividualReport(item.submissionId)}
+                            disabled={!item.submissionId || (item.status !== 'Pass' && item.status !== 'Fail') || exporting}
+                            className="flex-1 min-w-[100px] min-h-[44px] bg-white border border-slate-200 rounded-lg text-xs font-semibold text-primary hover:bg-blue-50 transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-40"
+                          >
+                            <Eye className="w-4 h-4" />
+                            <span>View</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openRowAuditReport({
+                                submissionId: item.submissionId,
+                                assignmentId: item.assignmentId,
+                                templateId: item.templateId,
+                                employeeUid: item.employeeUid
+                              })
+                            }
+                            disabled={auditModalLoading}
+                            className="flex-1 min-w-[110px] min-h-[44px] bg-white border border-slate-200 rounded-lg text-xs font-semibold text-primary hover:bg-blue-50 transition-colors inline-flex items-center justify-center gap-1.5"
+                          >
+                            <History className="w-4 h-4" />
+                            <span>Audit Trail</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadRowAuditReportPdf({
+                                submissionId: item.submissionId,
+                                assignmentId: item.assignmentId,
+                                templateId: item.templateId,
+                                employeeUid: item.employeeUid
+                              })
+                            }
+                            disabled={exportingAuditPdf}
+                            className="min-w-[44px] min-h-[44px] bg-white border border-slate-200 rounded-lg text-sky-700 hover:bg-sky-50 transition-colors inline-flex items-center justify-center"
+                            aria-label="Download Final Audit Report PDF"
+                          >
+                            <FileText className="w-4 h-4" />
+                          </button>
+                          {item.submissionId && (item.status === 'Pass' || item.status === 'Fail') && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => downloadIndividualReport(item.submissionId!, false)}
+                                disabled={exporting}
+                                className="min-w-[44px] min-h-[44px] bg-white border border-slate-200 rounded-lg text-primary hover:bg-blue-50 transition-colors inline-flex items-center justify-center disabled:opacity-50"
+                                aria-label="Download Report PDF"
+                              >
+                                <Download className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => downloadIndividualReport(item.submissionId!, true)}
+                                disabled={exporting}
+                                className="min-w-[44px] min-h-[44px] border border-indigo-200 bg-indigo-50 rounded-lg text-indigo-700 hover:bg-indigo-100 transition-colors inline-flex items-center justify-center disabled:opacity-50"
+                                aria-label="Download Document with Final Audit Report"
+                              >
+                                <FileCheck2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="py-12 px-6 text-center text-slate-500">
+                      <div className="flex flex-col items-center justify-center gap-2">
+                        <ClipboardList className="w-8 h-8 text-slate-300" />
+                        <p className="font-semibold text-slate-700">No training or assessment records found.</p>
+                        <p className="text-xs text-slate-500">Try adjusting the employee selection or date filter.</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Desktop Table (>= md) */}
+                <div className="hidden md:block overflow-x-auto max-h-[65vh]">
                   <table className="w-full text-left text-sm border-collapse">
                     <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200 text-xs uppercase font-semibold text-slate-500 tracking-wider">
                       <tr>
@@ -1829,8 +2227,8 @@ export default function Reports() {
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
                       {summaryReportData.items.length > 0 ? (
-                        summaryReportData.items.map((item, idx) => (
-                          <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
+                        paginatedSummaryItems.map((item, idx) => (
+                          <tr key={`${item.assignmentId || idx}-${item.employeeUid || item.sNo}`} className="hover:bg-slate-50/80 transition-colors">
                             <td className="py-3.5 px-4 text-center font-mono tabular-nums text-slate-500">{item.sNo}</td>
                             {summaryUserId === 'all' && (
                               <td className="py-3.5 px-4 font-semibold text-slate-900">{item.employeeName || '-'}</td>
@@ -1956,6 +2354,33 @@ export default function Reports() {
                     </tbody>
                   </table>
                 </div>
+                <PaginationBar
+                  currentPage={summaryPage}
+                  totalItems={summaryReportData.items.length}
+                  pageSize={summaryPageSize}
+                  onPageChange={setSummaryPage}
+                  onPageSizeChange={(size) => {
+                    setSummaryPageSize(size);
+                    setSummaryPage(1);
+                  }}
+                  itemLabel="records"
+                />
+              </div>
+            </div>
+          )}
+
+          {!summaryReportData && summaryLoading && (
+            <div className="space-y-6 animate-pulse">
+              <div className="bg-white p-4 rounded-xl border border-slate-200 h-20" />
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+                {Array.from({ length: 5 }).map((_, i) => (
+                  <div key={i} className="bg-white p-4 rounded-xl border border-slate-200 h-24" />
+                ))}
+              </div>
+              <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-3">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="h-9 bg-slate-100 rounded" />
+                ))}
               </div>
             </div>
           )}
@@ -1985,9 +2410,9 @@ export default function Reports() {
       ) : (
         <div className="space-y-6">
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+            <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 bg-slate-50/70">
               <h3 className="font-semibold text-base text-slate-900">Custom Report Builder</h3>
-              <div className="flex flex-wrap gap-2">
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 w-full sm:w-auto">
                 <button 
                   type="button"
                   disabled={exporting}
@@ -1995,7 +2420,7 @@ export default function Reports() {
                     shouldScrollToCustomResultsRef.current = true;
                     handleView('Custom Report');
                   }}
-                  className="h-9 px-3.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Eye className="w-3.5 h-3.5 text-primary" />
                   <span>View Report</span>
@@ -2004,7 +2429,7 @@ export default function Reports() {
                 type="button"
                 disabled={exporting}
                 onClick={() => handleExport('Custom Report', 'excel')}
-                className="h-9 px-3.5 bg-emerald-600 text-white rounded-lg text-xs font-medium hover:bg-emerald-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-emerald-600 text-white rounded-lg text-xs font-medium hover:bg-emerald-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Excel</span>
@@ -2013,16 +2438,16 @@ export default function Reports() {
                 type="button"
                 onClick={() => handleDownloadCustomAuditPdf('Custom Report')}
                 disabled={exportingAuditPdf}
-                className="h-9 px-3.5 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <History className="w-3.5 h-3.5" />
-                <span>Final Audit Report PDF</span>
+                <History className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Final Audit PDF</span>
               </button>
               <button 
                 type="button"
                 disabled={exporting}
                 onClick={() => handleExport('Custom Report', 'pdf', false)}
-                className="h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <FileText className="w-3.5 h-3.5" />
                 <span>PDF</span>
@@ -2031,21 +2456,37 @@ export default function Reports() {
                 type="button"
                 onClick={() => handleExport('Custom Report', 'pdf', true)}
                 disabled={exporting}
-                className="h-9 px-3.5 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="col-span-2 sm:col-span-1 min-h-[44px] sm:min-h-0 sm:h-9 px-3.5 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <FileCheck2 className="w-3.5 h-3.5" />
-                <span>Document + Final Audit Report</span>
+                <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Document + Final Audit Report</span>
               </button>
             </div>
           </div>
-          <div className="p-6 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+
+          {/* Mobile Filters Accordion Toggle */}
+          <div className="md:hidden px-4 pt-3">
+            <button
+              type="button"
+              onClick={() => setMobileCustomFiltersOpen((prev) => !prev)}
+              className="w-full min-h-[44px] px-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-2">
+                <Filter className="w-4 h-4 text-primary" />
+                <span>Filters</span>
+              </span>
+              <span>{mobileCustomFiltersOpen ? 'Hide' : 'Show'}</span>
+            </button>
+          </div>
+
+          <div className={cn('p-4 sm:p-6 grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4', mobileCustomFiltersOpen ? 'grid' : 'hidden md:grid')}>
             <div className="space-y-1.5">
               <label htmlFor="custom-date-range" className="text-xs font-semibold uppercase tracking-wider text-slate-500">Date Range</label>
               <select 
                 id="custom-date-range"
                 value={filters.dateRange}
                 onChange={e => setFilters({...filters, dateRange: e.target.value})}
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">All Time</option>
                 <option value="30">Last 30 Days</option>
@@ -2063,7 +2504,7 @@ export default function Reports() {
                     type="date"
                     value={filters.startDate}
                     onChange={e => setFilters({...filters, startDate: e.target.value})}
-                    className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
+                    className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -2073,7 +2514,7 @@ export default function Reports() {
                     type="date"
                     value={filters.endDate}
                     onChange={e => setFilters({...filters, endDate: e.target.value})}
-                    className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
+                    className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 tabular-nums"
                   />
                 </div>
               </>
@@ -2084,7 +2525,7 @@ export default function Reports() {
                 id="custom-employee"
                 value={filters.userId}
                 onChange={e => setFilters({...filters, userId: e.target.value})}
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">All Employees</option>
                 {users.map(u => (
@@ -2098,7 +2539,7 @@ export default function Reports() {
                 id="custom-department"
                 value={filters.departmentId}
                 onChange={e => setFilters({...filters, departmentId: e.target.value})}
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">All Departments</option>
                 {departments.map(d => (
@@ -2112,7 +2553,7 @@ export default function Reports() {
                 id="custom-template"
                 value={filters.templateId}
                 onChange={e => setFilters({...filters, templateId: e.target.value})}
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">All Templates</option>
                 {templates.map(t => (
@@ -2126,7 +2567,7 @@ export default function Reports() {
                 id="custom-status"
                 value={filters.status}
                 onChange={e => setFilters({...filters, status: e.target.value})}
-                className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                className="w-full h-11 md:h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm md:text-xs font-medium text-slate-800 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               >
                 <option value="all">All Results</option>
                 <option value="pass">Pass Only</option>
@@ -2156,7 +2597,7 @@ export default function Reports() {
                   type="button"
                   aria-label="Close Custom Report results"
                   onClick={() => setPreviewData(null)}
-                  className="h-8 px-3 border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5"
+                  className="min-h-[40px] sm:min-h-0 sm:h-8 px-3 border border-slate-200 bg-white text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>Close</span>
@@ -2164,7 +2605,133 @@ export default function Reports() {
               </div>
 
               {previewData.rows.length > 0 ? (
-                <div className="overflow-x-auto lg:overflow-x-visible max-h-[65vh] overflow-y-auto">
+                <>
+                {/* Mobile Stacked Cards (< md) */}
+                <div className="md:hidden divide-y divide-slate-100">
+                  {paginatedPreviewRows.map((row, idx) => {
+                    const rowMap = new Map<string, any>();
+                    previewData.headers.forEach((h, hIdx) => rowMap.set(h, row[hIdx]));
+                    const assessmentCell = rowMap.get('Assessment');
+                    const actionCell = rowMap.get('Actions');
+                    const resultVal = String(rowMap.get('Result') || '');
+                    const normResult = resultVal.toLowerCase();
+                    return (
+                      <div key={idx} className="p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 truncate">
+                              {rowMap.get('S.No')}. {rowMap.get('Employee Name')}
+                            </p>
+                            <p className="text-xs font-mono text-slate-500 mt-0.5">
+                              {rowMap.get('Employee ID')} • {rowMap.get('Department') || ''}
+                            </p>
+                          </div>
+                          <span
+                            className={cn(
+                              'px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide border shrink-0',
+                              normResult === 'pass' && 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                              normResult === 'fail' && 'bg-rose-50 text-rose-700 border-rose-200',
+                              normResult === 'pending' && 'bg-amber-50 text-amber-700 border-amber-200',
+                              normResult !== 'pass' && normResult !== 'fail' && normResult !== 'pending' && 'bg-slate-50 text-slate-700 border-slate-200'
+                            )}
+                          >
+                            {resultVal}
+                          </span>
+                        </div>
+
+                        <div className="bg-slate-50/80 border border-slate-200/70 rounded-lg p-3 space-y-2 text-xs">
+                          <div>
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Assessment</p>
+                            <div className="flex items-center gap-2 flex-wrap mt-0.5">
+                              <span className="font-medium text-slate-900 break-words">
+                                {typeof assessmentCell === 'object' && assessmentCell?.type === 'assessment'
+                                  ? assessmentCell.title
+                                  : assessmentCell}
+                              </span>
+                              {typeof assessmentCell === 'object' && assessmentCell?.isReassessment && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                                  Re-Assessment
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-slate-200/70">
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Score</p>
+                              <p className="font-semibold font-mono text-slate-900 tabular-nums mt-0.5">{rowMap.get('Score')}</p>
+                            </div>
+                            <div>
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Submitted At</p>
+                              <p className="font-mono text-slate-700 tabular-nums mt-0.5">{rowMap.get('Submitted At')}</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {typeof actionCell === 'object' && actionCell?.type === 'action' && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => viewIndividualReport(actionCell.submissionId)}
+                              disabled={actionCell.disabled || exporting}
+                              className="flex-1 min-w-[100px] min-h-[44px] bg-white border border-slate-200 hover:bg-blue-50 rounded-lg text-xs font-semibold text-primary disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <Eye className="w-4 h-4" />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openRowAuditReport({
+                                  submissionId: actionCell.submissionId,
+                                  assignmentId: actionCell.assignmentId
+                                })
+                              }
+                              className="flex-1 min-w-[110px] min-h-[44px] bg-white border border-slate-200 hover:bg-sky-50 rounded-lg text-xs font-semibold text-sky-700 inline-flex items-center justify-center gap-1.5"
+                            >
+                              <History className="w-4 h-4" />
+                              <span>Audit Trail</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadRowAuditReportPdf({
+                                  submissionId: actionCell.submissionId,
+                                  assignmentId: actionCell.assignmentId
+                                })
+                              }
+                              disabled={exportingAuditPdf}
+                              className="min-w-[44px] min-h-[44px] bg-white border border-slate-200 hover:bg-sky-50 rounded-lg text-sky-700 disabled:opacity-50 inline-flex items-center justify-center"
+                              aria-label="Final Audit Report PDF"
+                            >
+                              <FileText className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadIndividualReport(actionCell.submissionId, false)}
+                              disabled={actionCell.disabled || exporting}
+                              className="min-w-[44px] min-h-[44px] bg-white border border-slate-200 hover:bg-blue-50 rounded-lg text-primary disabled:opacity-50 inline-flex items-center justify-center"
+                              aria-label="Download PDF"
+                            >
+                              <Download className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadIndividualReport(actionCell.submissionId, true)}
+                              disabled={actionCell.disabled || exporting}
+                              className="min-w-[44px] min-h-[44px] bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg text-indigo-700 disabled:opacity-50 inline-flex items-center justify-center"
+                              aria-label="Download Document with Final Audit Report"
+                            >
+                              <FileCheck2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table (>= md) */}
+                <div className="hidden md:block overflow-x-auto lg:overflow-x-visible max-h-[65vh] overflow-y-auto">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
                       <tr>
@@ -2184,7 +2751,7 @@ export default function Reports() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
-                      {previewData.rows.map((row, i) => (
+                      {paginatedPreviewRows.map((row, i) => (
                         <tr key={i} className="hover:bg-slate-50/80 transition-colors">
                           {row.map((cell: any, j: number) => {
                             const headerLabel = previewData.headers[j];
@@ -2301,6 +2868,18 @@ export default function Reports() {
                     </tbody>
                   </table>
                 </div>
+                <PaginationBar
+                  currentPage={customPage}
+                  totalItems={previewData.rows.length}
+                  pageSize={customPageSize}
+                  onPageChange={setCustomPage}
+                  onPageSizeChange={(size) => {
+                    setCustomPageSize(size);
+                    setCustomPage(1);
+                  }}
+                  itemLabel="records"
+                />
+                </>
               ) : (
                 <div className="py-12 px-6 text-center text-slate-500">
                   <div className="flex flex-col items-center justify-center gap-2">
@@ -2311,7 +2890,7 @@ export default function Reports() {
                 </div>
               )}
 
-              <div className="p-4 border-t border-slate-200 bg-slate-50/50 flex flex-wrap justify-end gap-2.5">
+              <div className="p-4 border-t border-slate-200 bg-slate-50/50 flex flex-col sm:flex-row sm:flex-wrap justify-end gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -2319,7 +2898,7 @@ export default function Reports() {
                     handleDownloadCustomAuditPdf(title);
                   }}
                   disabled={exportingAuditPdf}
-                  className="h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   {exportingAuditPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <History className="w-3.5 h-3.5" />}
                   <span>Final Audit Report PDF</span>
@@ -2330,7 +2909,7 @@ export default function Reports() {
                     const title = previewData.title;
                     handleExport(title, 'pdf', false);
                   }}
-                  className="h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <FileText className="w-3.5 h-3.5" />
                   <span>Download PDF</span>
@@ -2342,7 +2921,7 @@ export default function Reports() {
                     handleExport(title, 'pdf', true);
                   }}
                   disabled={exporting}
-                  className="h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <FileCheck2 className="w-3.5 h-3.5" />
                   <span>Download Document with Final Audit Report</span>
@@ -2358,18 +2937,18 @@ export default function Reports() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="individual-report-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-4xl max-h-[90vh] rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
-            <div className="p-5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-              <div className="flex items-center gap-3.5">
+          <div className="bg-white w-full max-w-4xl max-h-[92dvh] sm:max-h-[90dvh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+              <div className="flex items-center gap-3 min-w-0">
                 <BrandLogo area="reports" size="lg" />
-                <div>
-                  <h3 id="individual-report-modal-title" className="text-lg font-semibold text-slate-900">{reportCompanyName}</h3>
+                <div className="min-w-0">
+                  <h3 id="individual-report-modal-title" className="text-base sm:text-lg font-semibold text-slate-900 truncate">{reportCompanyName}</h3>
                   <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                     <span className="text-xs font-medium text-primary">Evaluation Report</span>
                     <span className="text-slate-300">•</span>
-                    <p className="text-xs text-slate-500">
+                    <p className="text-xs text-slate-500 break-words">
                       {selectedIndividualReport.user?.displayName} - {selectedIndividualReport.template?.name}
                     </p>
                   </div>
@@ -2379,18 +2958,18 @@ export default function Reports() {
                 type="button"
                 aria-label="Close modal"
                 onClick={() => setSelectedIndividualReport(null)}
-                className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:p-2 flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             
-            <div className="flex-1 overflow-auto p-6 space-y-6">
+            <div className="flex-1 overflow-auto p-4 sm:p-6 space-y-6">
               {/* Info Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-3">
                   <h4 className="font-semibold text-xs uppercase text-slate-500 tracking-wider border-b border-slate-200 pb-1.5">Employee Details</h4>
-                  <div className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-2 text-sm">
+                  <div className="grid grid-cols-[110px_1fr] sm:grid-cols-[120px_1fr] gap-x-3 sm:gap-x-4 gap-y-2 text-sm">
                     <span className="text-slate-500">Name:</span>
                     <span className="font-medium text-slate-900 break-words">{selectedIndividualReport.user?.displayName || 'N/A'}</span>
                     <span className="text-slate-500">Employee ID:</span>
@@ -2405,7 +2984,7 @@ export default function Reports() {
                 </div>
                 <div className="space-y-3">
                   <h4 className="font-semibold text-xs uppercase text-slate-500 tracking-wider border-b border-slate-200 pb-1.5">SOP Information</h4>
-                  <div className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-2 text-sm">
+                  <div className="grid grid-cols-[110px_1fr] sm:grid-cols-[120px_1fr] gap-x-3 sm:gap-x-4 gap-y-2 text-sm">
                     <span className="text-slate-500">SOP Name:</span>
                     <span className="font-medium text-slate-900 break-words flex items-center gap-2 flex-wrap">
                       <span>{selectedIndividualReport.template?.name || 'N/A'}</span>
@@ -2442,7 +3021,7 @@ export default function Reports() {
               )}
 
               {/* Summary Card */}
-              <div className="bg-slate-50 rounded-xl p-5 flex items-center justify-around border border-slate-200">
+              <div className="bg-slate-50 rounded-xl p-4 sm:p-5 flex items-center justify-around border border-slate-200">
                 <div className="text-center">
                   <p className="text-xs text-slate-500 uppercase font-semibold tracking-wider mb-1.5">Result</p>
                   <span className={cn(
@@ -2466,7 +3045,49 @@ export default function Reports() {
               {/* Detailed Results */}
               <div className="space-y-3">
                 <h4 className="font-semibold text-base text-slate-900">Detailed SOP Results</h4>
-                <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-[50vh]">
+
+                {/* Mobile Q&A Cards (< md) */}
+                <div className="md:hidden space-y-2.5">
+                  {selectedIndividualReport.template.questions.map((q: any, index: number) => {
+                    const score = selectedIndividualReport.evaluation.questionScores[q.id] || 0;
+                    const isCorrect = score > 0;
+                    const answer = selectedIndividualReport.submission.answers[q.id];
+                    const formatAnswer = (ans: any) => {
+                      if (ans === undefined || ans === null) return '-';
+                      if (typeof ans === 'string') return ans;
+                      if (Array.isArray(ans)) return ans.join(', ');
+                      if (typeof ans === 'object' && ans.name) return `File: ${ans.name}`;
+                      return String(ans);
+                    };
+                    return (
+                      <div key={q.id} className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="font-semibold text-slate-900 break-words">
+                            {index + 1}. {q.text}
+                          </p>
+                          <span className={cn(
+                            "px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase shrink-0",
+                            isCorrect ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-rose-50 text-rose-700 border-rose-200"
+                          )}>
+                            {isCorrect ? 'Correct' : 'Wrong'}
+                          </span>
+                        </div>
+                        <div className="bg-slate-50 rounded-lg p-2.5">
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Employee Answer</p>
+                          <p className="text-slate-700 break-words mt-0.5">{formatAnswer(answer)}</p>
+                        </div>
+                        {selectedIndividualReport.evaluation.questionComments[q.id] && (
+                          <p className="text-slate-500 italic break-words">
+                            Comment: {selectedIndividualReport.evaluation.questionComments[q.id]}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table (>= md) */}
+                <div className="hidden md:block border border-slate-200 rounded-xl overflow-x-auto max-h-[50vh]">
                   <table className="w-full text-left text-sm border-collapse">
                     <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500">
                       <tr>
@@ -2518,7 +3139,7 @@ export default function Reports() {
               </div>
 
               {/* Reviewer Feedback */}
-              <div className="space-y-4 bg-blue-50/50 p-5 rounded-xl border border-blue-200">
+              <div className="space-y-4 bg-blue-50/50 p-4 sm:p-5 rounded-xl border border-blue-200">
                 <h4 className="font-semibold text-base text-slate-900 flex items-center gap-2">
                   <ClipboardList className="w-4 h-4 text-primary" />
                   Reviewer Feedback
@@ -2547,11 +3168,13 @@ export default function Reports() {
 
               {/* Report-Wise Full Lifecycle Audit Trail */}
               {individualLifecycleSummary ? (
-                <AuditLifecyclePanel
-                  summary={individualLifecycleSummary}
-                  compact
-                  title="Complete Report Audit Trail (Initiation to Closure)"
-                />
+                <Suspense fallback={<div className="h-24 bg-slate-50 rounded-xl border border-slate-200 animate-pulse" />}>
+                  <LazyAuditLifecyclePanel
+                    summary={individualLifecycleSummary}
+                    compact
+                    title="Complete Report Audit Trail (Initiation to Closure)"
+                  />
+                </Suspense>
               ) : (
                 <div className="space-y-2 bg-slate-50 p-5 rounded-xl border border-slate-200">
                   <h4 className="font-semibold text-xs uppercase tracking-wider text-slate-500 flex items-center gap-2">
@@ -2563,11 +3186,11 @@ export default function Reports() {
               )}
             </div>
 
-            <div className="p-4 border-t border-slate-200 bg-slate-50/50 flex flex-wrap justify-end gap-2.5">
+            <div className="p-4 pb-safe border-t border-slate-200 bg-slate-50/50 flex flex-col sm:flex-row sm:flex-wrap justify-end gap-2.5">
               <button 
                 type="button"
                 onClick={() => setSelectedIndividualReport(null)}
-                className="h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
               >
                 Close
               </button>
@@ -2588,7 +3211,7 @@ export default function Reports() {
                     }
                   }}
                   disabled={exportingAuditPdf}
-                  className="h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   {exportingAuditPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <History className="w-3.5 h-3.5" />}
                   <span>Final Audit Report PDF</span>
@@ -2601,7 +3224,7 @@ export default function Reports() {
                   downloadIndividualReport(subId, false);
                 }}
                 disabled={exporting}
-                className="h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download PDF</span>
@@ -2613,7 +3236,7 @@ export default function Reports() {
                   downloadIndividualReport(subId, true);
                 }}
                 disabled={exporting}
-                className="h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileCheck2 className="w-3.5 h-3.5" />}
                 <span>Download Document with Final Audit Report</span>
@@ -2628,17 +3251,17 @@ export default function Reports() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="report-wise-audit-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-5xl max-h-[90vh] rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
-            <div className="p-5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-              <div className="flex items-center gap-3">
+          <div className="bg-white w-full max-w-5xl max-h-[92dvh] sm:max-h-[90dvh] rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+              <div className="flex items-center gap-3 min-w-0">
                 <BrandLogo area="reports" size="md" />
-                <div>
-                  <h3 id="report-wise-audit-modal-title" className="text-lg font-semibold text-slate-900">
+                <div className="min-w-0">
+                  <h3 id="report-wise-audit-modal-title" className="text-base sm:text-lg font-semibold text-slate-900 truncate">
                     Report-Wise Final Audit Report
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">
                     {normalizeSyMetricText(auditModalSummary.entityTitle)}
                   </p>
                 </div>
@@ -2647,23 +3270,25 @@ export default function Reports() {
                 type="button"
                 aria-label="Close modal"
                 onClick={() => setAuditModalSummary(null)}
-                className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:p-2 flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-5 overflow-y-auto flex-1">
-              <AuditLifecyclePanel
-                summary={auditModalSummary}
-                compact
-                title="Report-Wise Final Audit Report (Changes & Activities)"
-              />
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1">
+              <Suspense fallback={<div className="h-32 bg-slate-50 rounded-xl border border-slate-200 animate-pulse" />}>
+                <LazyAuditLifecyclePanel
+                  summary={auditModalSummary}
+                  compact
+                  title="Report-Wise Final Audit Report (Changes & Activities)"
+                />
+              </Suspense>
             </div>
-            <div className="p-4 border-t border-slate-200 bg-slate-50/50 flex flex-wrap justify-end gap-2.5">
+            <div className="p-4 pb-safe border-t border-slate-200 bg-slate-50/50 flex flex-col sm:flex-row sm:flex-wrap justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setAuditModalSummary(null)}
-                className="h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 whitespace-nowrap shrink-0 transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-xs font-medium hover:bg-slate-50 whitespace-nowrap shrink-0 transition-colors"
               >
                 Close
               </button>
@@ -2683,7 +3308,7 @@ export default function Reports() {
                     setExportingAuditPdf(false);
                   }
                 }}
-                className="h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-sky-600 text-white rounded-lg text-xs font-medium hover:bg-sky-700 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 {exportingAuditPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <History className="w-3.5 h-3.5" />}
                 <span>Final Audit Report PDF</span>
@@ -2694,7 +3319,7 @@ export default function Reports() {
                     type="button"
                     disabled={exporting}
                     onClick={() => downloadIndividualReport(auditModalSummary.entityId, false)}
-                    className="h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-primary text-primary-foreground rounded-lg text-xs font-medium hover:bg-primary/90 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download PDF</span>
@@ -2703,7 +3328,7 @@ export default function Reports() {
                     type="button"
                     disabled={exporting}
                     onClick={() => downloadIndividualReport(auditModalSummary.entityId, true)}
-                    className="h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-0 sm:h-9 px-4 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 disabled:opacity-60 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <FileCheck2 className="w-3.5 h-3.5" />
                     <span>Download Document with Final Audit Report</span>

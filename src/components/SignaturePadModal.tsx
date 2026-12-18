@@ -60,39 +60,60 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
   useEffect(() => {
     if (!isOpen || mode !== 'draw') return;
 
-    const timer = setTimeout(() => {
+    const initOrResizeCanvas = () => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Set canvas display resolution for high DPI
       const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
-      ctx.scale(dpr, dpr);
+      if (rect.width === 0 || rect.height === 0) return;
 
-      // Baseline styling
+      // Preserve existing signature pixels across mobile resize / orientation changes
+      let snapshot: HTMLCanvasElement | null = null;
+      if (hasDrawn && canvas.width > 0 && canvas.height > 0) {
+        snapshot = document.createElement('canvas');
+        snapshot.width = canvas.width;
+        snapshot.height = canvas.height;
+        snapshot.getContext('2d')?.drawImage(canvas, 0, 0);
+      }
+
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Draw baseline guide
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(24, rect.height - 32);
+      ctx.lineTo(rect.width - 24, rect.height - 32);
+      ctx.stroke();
+
+      if (snapshot) {
+        ctx.drawImage(snapshot, 0, 0, rect.width, rect.height);
+      }
+
+      ctx.setLineDash([]);
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 2.5;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      
-      // Draw signature line indicator
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = '#cbd5e1';
-      ctx.beginPath();
-      ctx.moveTo(30, rect.height - 35);
-      ctx.lineTo(rect.width - 30, rect.height - 35);
-      ctx.stroke();
+    };
 
-      ctx.setLineDash([]);
-      ctx.strokeStyle = '#0f172a';
-    }, 50);
+    const timer = setTimeout(initOrResizeCanvas, 50);
+    const ro = typeof ResizeObserver !== 'undefined' && canvasRef.current
+      ? new ResizeObserver(() => initOrResizeCanvas())
+      : null;
+    if (ro && canvasRef.current) ro.observe(canvasRef.current);
 
-    return () => clearTimeout(timer);
-  }, [isOpen, mode]);
+    return () => {
+      clearTimeout(timer);
+      ro?.disconnect();
+    };
+  }, [isOpen, mode, hasDrawn]);
 
   if (!isOpen) return null;
 
@@ -220,40 +241,40 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="sig-pad-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
     >
-      <div className="bg-white w-full max-w-lg rounded-xl shadow-xl border border-slate-200 flex flex-col overflow-hidden">
+      <div className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-xl max-h-[92dvh] shadow-xl border border-slate-200 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/80">
-          <div>
+        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 bg-slate-50/80 shrink-0">
+          <div className="min-w-0">
             <h3 id="sig-pad-modal-title" className="font-semibold text-base text-slate-900 flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-primary" />
-              {title}
+              <ShieldCheck className="w-4 h-4 text-primary shrink-0" />
+              <span className="truncate">{title}</span>
             </h3>
-            <p className="text-xs text-slate-600 mt-0.5">{roleDescription}</p>
+            <p className="text-xs text-slate-600 mt-0.5 truncate">{roleDescription}</p>
           </div>
           <button
             onClick={onClose}
             aria-label="Close signature modal"
-            className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Content */}
-        <div className="p-6 space-y-4">
+        <div className="p-4 sm:p-6 space-y-4 overflow-y-auto touch-scroll flex-1">
           {/* Signer Info Banner */}
-          <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-sm">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-sm">
+            <div className="min-w-0">
               <span className="text-xs text-slate-500 block font-medium">Signer Identity</span>
-              <strong className="text-slate-900 text-sm font-semibold">{signerName || 'Trainee'}</strong>
+              <strong className="text-slate-900 text-sm font-semibold break-words">{signerName || 'Trainee'}</strong>
             </div>
-            <div className="text-right">
-              <span className="text-xs text-slate-500 font-medium flex items-center gap-1 justify-end mb-0.5">
+            <div className="sm:text-right">
+              <span className="text-xs text-slate-500 font-medium flex items-center gap-1 sm:justify-end mb-0.5">
                 <Calendar className="w-3.5 h-3.5" /> Date (DD-MMM-YYYY)
               </span>
-              <span className="font-mono text-xs font-semibold text-primary px-2 py-0.5 bg-primary/10 border border-primary/20 rounded-md tabular-nums">
+              <span className="font-mono text-xs font-semibold text-primary px-2 py-0.5 bg-primary/10 border border-primary/20 rounded-md tabular-nums inline-block">
                 {formattedToday}
               </span>
             </div>
@@ -265,7 +286,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
               type="button"
               onClick={() => setMode('draw')}
               aria-pressed={mode === 'draw'}
-              className={`flex-1 flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-md transition-all ${
+              className={`flex-1 min-h-[44px] sm:min-h-0 flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-md transition-all ${
                 mode === 'draw' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -276,7 +297,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
               type="button"
               onClick={() => setMode('type')}
               aria-pressed={mode === 'type'}
-              className={`flex-1 flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-md transition-all ${
+              className={`flex-1 min-h-[44px] sm:min-h-0 flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-md transition-all ${
                 mode === 'type' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -288,7 +309,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           {/* Canvas or Typed Input */}
           {mode === 'draw' ? (
             <div className="space-y-2">
-              <div className="relative border-2 border-dashed border-slate-300 rounded-xl bg-white overflow-hidden touch-none h-44">
+              <div className="relative border-2 border-dashed border-slate-300 rounded-xl bg-white overflow-hidden touch-none h-44 sm:h-44">
                 <canvas
                   ref={canvasRef}
                   onMouseDown={startDrawing}
@@ -298,12 +319,12 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                   onTouchStart={startDrawing}
                   onTouchMove={draw}
                   onTouchEnd={stopDrawing}
-                  className="w-full h-full cursor-crosshair block"
+                  className="w-full h-full cursor-crosshair block touch-none"
                 />
                 {!hasDrawn && (
-                  <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center text-slate-400 text-xs gap-1">
+                  <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center text-slate-400 text-xs gap-1 px-4 text-center">
                     <PenTool className="w-5 h-5 opacity-50" />
-                    <span>Sign above this line using mouse or touch</span>
+                    <span>Sign above this line using finger or mouse</span>
                   </div>
                 )}
               </div>
@@ -312,7 +333,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                 <button
                   type="button"
                   onClick={handleClear}
-                  className="flex items-center gap-1 text-rose-600 hover:underline font-medium"
+                  className="min-h-[36px] sm:min-h-0 px-2 flex items-center gap-1 text-rose-600 hover:underline font-medium"
                 >
                   <Eraser className="w-3.5 h-3.5" /> Clear Signature
                 </button>
@@ -434,12 +455,12 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
         </div>
 
         {/* Footer actions */}
-        <div className="flex items-center justify-end gap-2.5 px-6 py-4 border-t border-slate-200 bg-slate-50/80">
+        <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 px-4 sm:px-6 py-3.5 sm:py-4 pb-safe border-t border-slate-200 bg-slate-50/80 shrink-0">
           <button
             type="button"
             disabled={saving}
             onClick={onClose}
-            className="px-4 h-10 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50"
+            className="min-h-[44px] sm:min-h-0 px-4 h-10 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50"
           >
             Cancel
           </button>
@@ -451,7 +472,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
               (requireDocumentReview && (!documentReviewedConfirmed || !reviewAttested))
             }
             onClick={handleSave}
-            className="inline-flex items-center gap-2 px-5 h-10 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-5 h-10 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-2xs"
           >
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
             {saving ? 'Saving Signature...' : 'Apply Digital Signature'}

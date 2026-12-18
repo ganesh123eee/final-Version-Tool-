@@ -1,24 +1,20 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, Suspense, lazy } from 'react';
 import { 
   ClipboardList, 
   Clock, 
   CheckCircle2, 
-  AlertCircle, 
   ArrowRight, 
   Search, 
   Filter, 
   Download, 
   FileText,
-  Trophy,
-  Target,
-  RotateCcw,
-  ChevronRight,
   Eye,
   X,
   Loader2,
   Calendar,
   History,
-  FileCheck2
+  FileCheck2,
+  RotateCcw
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -26,13 +22,19 @@ import { firestoreService } from '../services/firestoreService';
 import { trainingRegisterService } from '../services/trainingRegisterService';
 import { useAuth } from '../contexts/AuthContext';
 import { Assignment, Template, Submission, Evaluation, User as UserType, Department, AuditLog, TrainingRegisterTemplateConfig } from '../types';
-import { formatDate, formatDateTime, formatSignatureDate, cn, formatId, formatQuestionnaireVersion } from '../lib/utils';
+import { formatDate, formatDateTime, formatSignatureDate, cn, formatQuestionnaireVersion } from '../lib/utils';
 import { drawPdfBrandingHeader } from '../utils/pdfBranding';
 import { BrandLogo } from '../components/BrandLogo';
-import { AuditLifecyclePanel } from '../components/AuditLifecyclePanel';
-import { buildEvaluationReportLifecycle, LifecycleReportSummary, matchesSubmissionOrAssignmentLog } from '../utils/auditLifecycle';
+import { buildEvaluationReportLifecycle, LifecycleReportSummary } from '../utils/auditLifecycle';
+import { getCachedAuditLifecycleSummary, setCachedAuditLifecycleSummary } from '../utils/auditReportCache';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { PaginationBar } from '../components/PaginationBar';
+import { startPerfTimer } from '../utils/perfMonitor';
+import { savePdfDocument } from '../utils/mobileDownload';
 
-type TabType = 'active' | 'results' | 'reports'; // Keeping for type safety if needed elsewhere, but activeTab is removed
+const LazyAuditLifecyclePanel = lazy(() =>
+  import('../components/AuditLifecyclePanel').then((m) => ({ default: m.AuditLifecyclePanel }))
+);
 
 interface ResultItem {
   submission: Submission;
@@ -53,6 +55,9 @@ export default function MyAssessments() {
   const [endDate, setEndDate] = useState('');
   const [exporting, setExporting] = useState(false);
   const [tempSearch, setTempSearch] = useState('');
+  const debouncedTempSearch = useDebouncedValue(tempSearch, 300);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [selectedResult, setSelectedResult] = useState<ResultItem | null>(null);
   const [modalExtraData, setModalExtraData] = useState<{ reviewerName: string; deptName: string; } | null>(null);
   const [resultLifecycleSummary, setResultLifecycleSummary] = useState<LifecycleReportSummary | null>(null);
@@ -61,9 +66,9 @@ export default function MyAssessments() {
   useEffect(() => {
     const loadData = async () => {
       if (!user) return;
+      const endTimer = startPerfTimer('page', 'MyAssessments');
       setLoading(true);
       try {
-        // Load all necessary data in parallel
         const [allAssignments, allSubmissions, allEvaluations, allTemplates, allDepts] = await Promise.all([
           firestoreService.getCollection<Assignment>('assignments'),
           firestoreService.getCollection<Submission>('submissions'),
@@ -74,6 +79,19 @@ export default function MyAssessments() {
 
         setDepartments(allDepts);
 
+        const templateById = new Map<string, Template>();
+        for (const t of allTemplates) templateById.set(t.id, t);
+
+        const assignById = new Map<string, Assignment>();
+        for (const a of allAssignments) assignById.set(a.id, a);
+
+        const evalBySubId = new Map<string, Evaluation>();
+        for (const e of allEvaluations) {
+          if (e.submissionId && !evalBySubId.has(e.submissionId)) {
+            evalBySubId.set(e.submissionId, e);
+          }
+        }
+
         const userIds = new Set(
           [user.uid, user.id, user.email].filter(Boolean).map(v => String(v).trim().toLowerCase())
         );
@@ -81,66 +99,60 @@ export default function MyAssessments() {
           Boolean(val && userIds.has(String(val).trim().toLowerCase()));
 
         const userSubmissions = allSubmissions.filter(s => matchesCurrentUser(s.employeeId));
-        
-        // Assignments that are active and either not started or in progress
+        const subsByAssignId = new Map<string, Submission[]>();
+        for (const s of userSubmissions) {
+          const arr = subsByAssignId.get(s.assignmentId) || [];
+          arr.push(s);
+          subsByAssignId.set(s.assignmentId, arr);
+        }
+
+        const nowMs = Date.now();
         const userAssignments = allAssignments.filter(a => {
           const isTarget =
             (a.targetIds || []).some(tid => matchesCurrentUser(tid)) ||
             (user.departmentId && (a.targetIds || []).includes(user.departmentId));
           if (!isTarget || a.status !== 'active') return false;
-          
-          const assignmentSubs = userSubmissions.filter(s => s.assignmentId === a.id);
-          
-          // Check if expired
-          const isExpired = new Date(a.dueDate) < new Date();
-          if (isExpired) {
-            return false;
-          }
 
-          // 1. If there's a pending submission (submitted or under review), hide it from active
+          if (new Date(a.dueDate).getTime() < nowMs) return false;
+
+          const assignmentSubs = subsByAssignId.get(a.id) || [];
           const isPending = assignmentSubs.some(s => s.status === 'submitted' || s.status === 'under_review');
           if (isPending) return false;
 
-          // 2. If they have a completed submission that is a PASS, hide it
           const hasPassed = assignmentSubs.some(s => {
             if (s.status !== 'completed') return false;
-            const evaluation = allEvaluations.find(e => e.submissionId === s.id);
-            return evaluation?.result === 'pass';
+            return evalBySubId.get(s.id)?.result === 'pass';
           });
           if (hasPassed) return false;
 
-          // 3. Check attempt limit (exhausted original attempts are replaced by dedicated one-time re-assessment assignments)
           const attemptLimit = a.attemptLimit || 1;
-          const completedSubs = assignmentSubs.filter(s => s.status !== 'in_progress');
-          const inProgressSub = assignmentSubs.find(s => s.status === 'in_progress');
-          
-          if (completedSubs.length >= attemptLimit && !inProgressSub) {
-            return false;
-          }
+          const completedSubsCount = assignmentSubs.filter(s => s.status !== 'in_progress').length;
+          const hasInProgress = assignmentSubs.some(s => s.status === 'in_progress');
+          if (completedSubsCount >= attemptLimit && !hasInProgress) return false;
 
           return true;
         });
 
-        const assignmentsWithTemplates = userAssignments.map(a => ({
-          ...a,
-          template: allTemplates.find(t => t.id === a.templateId),
-          submission: userSubmissions.find(s => s.assignmentId === a.id && s.status === 'in_progress')
-        })).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        const assignmentsWithTemplates = userAssignments
+          .map(a => ({
+            ...a,
+            template: templateById.get(a.templateId),
+            submission: (subsByAssignId.get(a.id) || []).find(s => s.status === 'in_progress')
+          }))
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
         setAssignments(assignmentsWithTemplates);
 
-        // Submissions that are submitted, under_review, or completed
         const resultsData = userSubmissions
           .filter(s => s.status === 'submitted' || s.status === 'under_review' || s.status === 'completed')
           .map(s => {
-            const evaluation = allEvaluations.find(e => e.submissionId === s.id);
-            const assignment = allAssignments.find(a => a.id === s.assignmentId);
-            const template = allTemplates.find(t => t.id === (assignment?.templateId || (s as any).templateId));
-            
+            const evaluation = evalBySubId.get(s.id);
+            const assignment = assignById.get(s.assignmentId);
+            const template = templateById.get(assignment?.templateId || (s as any).templateId || '');
             return {
               submission: s,
               evaluation,
-              template: template || undefined,
+              template,
               assignment
             };
           });
@@ -148,6 +160,7 @@ export default function MyAssessments() {
         setResults(resultsData.sort((a, b) => 
           new Date(b.submission.submittedAt).getTime() - new Date(a.submission.submittedAt).getTime()
         ));
+        endTimer({ activeAssignments: assignmentsWithTemplates.length, results: resultsData.length });
       } catch (error) {
         console.error('Error loading data:', error);
       } finally {
@@ -155,15 +168,21 @@ export default function MyAssessments() {
       }
     };
 
-    loadData();
+    void loadData();
   }, [user]);
 
+  useEffect(() => {
+    setSearchQuery(debouncedTempSearch);
+    setCurrentPage(1);
+  }, [debouncedTempSearch]);
+
   const filteredResults = useMemo(() => {
+    const queryLower = searchQuery.toLowerCase();
     return results.filter(item => {
       const templateName = item.template?.name || 'Unknown Assessment';
       const assignmentId = item.assignment?.id || '';
-      const matchesSearch = templateName.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                           assignmentId.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesSearch = !queryLower || templateName.toLowerCase().includes(queryLower) || 
+                           assignmentId.toLowerCase().includes(queryLower);
       const matchesStatus = statusFilter === 'all' || item.evaluation?.result === statusFilter;
       
       let matchesDate = true;
@@ -187,6 +206,41 @@ export default function MyAssessments() {
       return matchesSearch && matchesStatus && matchesDate;
     });
   }, [results, searchQuery, statusFilter, startDate, endDate]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [statusFilter, startDate, endDate]);
+
+  const paginatedResults = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filteredResults.slice(start, start + pageSize);
+  }, [filteredResults, currentPage, pageSize]);
+
+  const buildResultLifecycleForItem = async (item: ResultItem): Promise<LifecycleReportSummary> => {
+    const cacheKey = `eval:${item.submission.id}`;
+    const versionKey = `${item.submission.status}|${item.evaluation?.reviewedAt || ''}`;
+    const cached = getCachedAuditLifecycleSummary(cacheKey, versionKey);
+    if (cached) return cached;
+
+    const entityIds = [item.submission.id, item.assignment?.id || '', item.evaluation?.id || ''].filter(Boolean);
+    const [relatedLogs, allUsers, tmplCfg] = await Promise.all([
+      firestoreService.getAuditLogsForEntity<AuditLog>(entityIds).catch(() => [] as AuditLog[]),
+      firestoreService.getCollection<UserType>('users').catch(() => (user ? [user] : [])),
+      trainingRegisterService.getTemplateConfig().catch(() => null as TrainingRegisterTemplateConfig | null)
+    ]);
+    const summary = buildEvaluationReportLifecycle({
+      submission: item.submission,
+      assignment: item.assignment || null,
+      evaluation: item.evaluation || null,
+      template: item.template || null,
+      users: allUsers.length > 0 ? allUsers : (user ? [user] : []),
+      departments,
+      logs: relatedLogs,
+      templateConfig: tmplCfg
+    });
+    setCachedAuditLifecycleSummary(cacheKey, versionKey, summary, item.submission.status === 'completed');
+    return summary;
+  };
 
   const handleViewReport = async (item: ResultItem) => {
     setSelectedResult(item);
@@ -214,53 +268,11 @@ export default function MyAssessments() {
     }
 
     try {
-      const [allLogs, allUsers, tmplCfg] = await Promise.all([
-        firestoreService.getCollection<AuditLog>('auditLogs').catch(() => [] as AuditLog[]),
-        firestoreService.getCollection<UserType>('users').catch(() => (user ? [user] : [])),
-        trainingRegisterService.getTemplateConfig().catch(() => null as TrainingRegisterTemplateConfig | null)
-      ]);
-      const relatedLogs = allLogs.filter(l =>
-        matchesSubmissionOrAssignmentLog(l, item.submission.id, item.assignment?.id)
-      );
-      setResultLifecycleSummary(
-        buildEvaluationReportLifecycle({
-          submission: item.submission,
-          assignment: item.assignment || null,
-          evaluation: item.evaluation || null,
-          template: item.template || null,
-          users: allUsers.length > 0 ? allUsers : (user ? [user] : []),
-          departments,
-          logs: relatedLogs,
-          templateConfig: tmplCfg
-        })
-      );
+      const summary = await buildResultLifecycleForItem(item);
+      setResultLifecycleSummary(summary);
     } catch (err) {
       console.error('Failed to build report lifecycle summary:', err);
     }
-  };
-
-  const buildResultLifecycleForItem = async (item: ResultItem): Promise<LifecycleReportSummary> => {
-    if (selectedResult?.submission.id === item.submission.id && resultLifecycleSummary) {
-      return resultLifecycleSummary;
-    }
-    const [allLogs, allUsers, tmplCfg] = await Promise.all([
-      firestoreService.getCollection<AuditLog>('auditLogs').catch(() => [] as AuditLog[]),
-      firestoreService.getCollection<UserType>('users').catch(() => (user ? [user] : [])),
-      trainingRegisterService.getTemplateConfig().catch(() => null as TrainingRegisterTemplateConfig | null)
-    ]);
-    const relatedLogs = allLogs.filter(l =>
-      matchesSubmissionOrAssignmentLog(l, item.submission.id, item.assignment?.id)
-    );
-    return buildEvaluationReportLifecycle({
-      submission: item.submission,
-      assignment: item.assignment || null,
-      evaluation: item.evaluation || null,
-      template: item.template || null,
-      users: allUsers.length > 0 ? allUsers : (user ? [user] : []),
-      departments,
-      logs: relatedLogs,
-      templateConfig: tmplCfg
-    });
   };
 
   const handleDownloadRowAuditPdf = async (item: ResultItem) => {
@@ -514,10 +526,10 @@ export default function MyAssessments() {
         await appendFinalAuditReportPagesToDoc(doc, lifecycleSummary, branding, {
           startOnNewPage: true
         });
-        doc.save(`Final_Report_${userName}_${templateName}_With_Final_Audit_Report.pdf`);
+        savePdfDocument(doc, `Final_Report_${userName}_${templateName}_With_Final_Audit_Report.pdf`);
         toast.success('Document with Final Audit Report downloaded successfully.');
       } else {
-        doc.save(`Final_Report_${userName}_${templateName}.pdf`);
+        savePdfDocument(doc, `Final_Report_${userName}_${templateName}.pdf`);
         toast.success('Report downloaded successfully.');
       }
 
@@ -687,31 +699,31 @@ export default function MyAssessments() {
               </button>
             </div>
             
-            <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
-              <div className="flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3 w-full lg:w-auto">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 w-full sm:w-auto">
+                <Calendar className="w-4 h-4 text-slate-400 shrink-0 hidden sm:block" />
                 <input 
                   type="date"
                   aria-label="Filter from date"
-                  className="h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm tabular-nums"
+                  className="flex-1 sm:flex-initial min-w-0 h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm tabular-nums"
                   value={startDate}
                   onChange={(e) => setStartDate(e.target.value)}
                 />
-                <span className="text-xs text-slate-400">to</span>
+                <span className="text-xs text-slate-400 shrink-0">to</span>
                 <input 
                   type="date"
                   aria-label="Filter to date"
-                  className="h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm tabular-nums"
+                  className="flex-1 sm:flex-initial min-w-0 h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm tabular-nums"
                   value={endDate}
                   onChange={(e) => setEndDate(e.target.value)}
                 />
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 w-full sm:w-auto">
                 <Filter className="w-4 h-4 text-slate-400 shrink-0" />
                 <select 
                   aria-label="Filter by result status"
-                  className="h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm font-medium text-slate-700"
+                  className="flex-1 sm:flex-initial h-10 px-3 bg-white border border-slate-300 rounded-lg outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 text-sm font-medium text-slate-700"
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value as any)}
                 >
@@ -724,7 +736,103 @@ export default function MyAssessments() {
           </div>
 
           <div className="bg-card rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="overflow-x-auto max-h-[540px]">
+            {/* Mobile Stacked Result Cards (< md) */}
+            <div className="md:hidden divide-y divide-slate-200">
+              {filteredResults.length > 0 ? (
+                paginatedResults.map((item, index) => (
+                  <div key={item.submission.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-[11px] font-mono text-slate-400 tabular-nums">#{(currentPage - 1) * pageSize + index + 1}</span>
+                        <h3 className="text-sm font-semibold text-slate-900 break-words">{item.template?.name || 'Unknown Assessment'}</h3>
+                        <p className="text-xs text-slate-500 mt-0.5 tabular-nums">{formatDate(item.submission.submittedAt)}</p>
+                      </div>
+                      {item.evaluation ? (
+                        <span className={cn(
+                          "inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase tracking-wide border shrink-0",
+                          item.evaluation.result === 'pass'
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : "bg-rose-50 text-rose-700 border-rose-200"
+                        )}>
+                          {item.evaluation.result}
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
+                          Under Review
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 rounded-lg p-2.5 border border-slate-200/80">
+                      <div>
+                        <span className="text-slate-500 block">Status</span>
+                        <span className="font-semibold text-slate-800 capitalize">{item.submission.status.replace('_', ' ')}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">Score</span>
+                        <span className="font-semibold text-slate-900 tabular-nums">
+                          {item.evaluation ? `${item.evaluation.finalScore.toFixed(1)}%` : 'Pending'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2 pt-0.5">
+                      <button 
+                        type="button"
+                        onClick={() => handleViewReport(item)}
+                        className="flex-1 min-h-[44px] px-3 bg-primary/10 text-primary border border-primary/20 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <Eye className="w-4 h-4" />
+                        <span>View</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadRowAuditPdf(item)}
+                        disabled={exportingAuditPdf}
+                        aria-label="Download Final Audit Report PDF"
+                        className="min-w-[44px] min-h-[44px] px-3 bg-sky-50 text-sky-700 border border-sky-200 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        {exportingAuditPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <History className="w-4 h-4" />}
+                        <span>Audit</span>
+                      </button>
+                      {item.evaluation && (
+                        <>
+                          <button 
+                            type="button"
+                            onClick={() => handleDownloadIndividualReport(item, false)}
+                            disabled={exporting}
+                            aria-label="Download evaluation PDF"
+                            className="min-w-[44px] min-h-[44px] px-3 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                          >
+                            {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                            <span>PDF</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadIndividualReport(item, true)}
+                            disabled={exporting}
+                            aria-label="Download document with Final Audit Report"
+                            className="min-w-[44px] min-h-[44px] px-3 bg-indigo-50 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                          >
+                            {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileCheck2 className="w-4 h-4" />}
+                            <span>Full</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="px-4 py-10 text-center">
+                  <FileText className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                  <p className="text-sm font-medium text-slate-700">No results found matching your criteria</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Try clearing your search or adjusting the date filters.</p>
+                </div>
+              )}
+            </div>
+
+            {/* Desktop Table (>= md) */}
+            <div className="hidden md:block overflow-x-auto max-h-[540px]">
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200">
                   <tr className="text-slate-500 text-[11px] font-semibold uppercase tracking-wider">
@@ -739,10 +847,10 @@ export default function MyAssessments() {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredResults.length > 0 ? (
-                    filteredResults.map((item, index) => (
+                    paginatedResults.map((item, index) => (
                       <tr key={item.submission.id} className="hover:bg-slate-50/80 transition-colors">
                         <td className="px-5 py-3.5 text-sm font-medium text-slate-500 tabular-nums">
-                          {index + 1}
+                          {(currentPage - 1) * pageSize + index + 1}
                         </td>
                         <td className="px-5 py-3.5">
                           <div className="text-sm font-medium text-slate-900">{item.template?.name || 'Unknown Assessment'}</div>
@@ -840,6 +948,17 @@ export default function MyAssessments() {
                 </tbody>
               </table>
             </div>
+            <PaginationBar
+              currentPage={currentPage}
+              totalItems={filteredResults.length}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+              itemLabel="results"
+            />
           </div>
         </div>
       </section>
@@ -850,14 +969,14 @@ export default function MyAssessments() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="result-modal-title"
-          className="fixed inset-0 bg-slate-950/45 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 bg-slate-950/45 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
         >
-          <div className="bg-card w-full max-w-4xl rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
-              <div className="flex items-center gap-3.5 min-w-0">
-                <BrandLogo area="reports" size="md" />
+          <div className="bg-card w-full sm:max-w-4xl rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden flex flex-col max-h-[92dvh] sm:max-h-[90dvh]">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/80 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <BrandLogo area="reports" size="md" className="hidden sm:flex shrink-0" />
                 <div className="min-w-0">
-                  <h2 id="result-modal-title" className="text-lg font-semibold text-slate-900 truncate">{selectedResult.template?.name || 'Assessment Details'}</h2>
+                  <h2 id="result-modal-title" className="text-base sm:text-lg font-semibold text-slate-900 truncate">{selectedResult.template?.name || 'Assessment Details'}</h2>
                   <p className="text-xs text-slate-500 tabular-nums">Submitted on {formatDateTime(selectedResult.submission.submittedAt)}</p>
                 </div>
               </div>
@@ -869,13 +988,13 @@ export default function MyAssessments() {
                   setModalExtraData(null);
                   setResultLifecycleSummary(null);
                 }}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
             
-            <div className="p-6 sm:p-8 overflow-y-auto flex-1 space-y-6">
+            <div className="p-4 sm:p-8 overflow-y-auto touch-scroll flex-1 space-y-6">
               {/* Info Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-3 p-4 rounded-xl bg-slate-50/70 border border-slate-200/80">
@@ -944,13 +1063,53 @@ export default function MyAssessments() {
 
               {selectedResult.evaluation ? (
                 <>
-                  {/* Detailed Results Table */}
+                  {/* Detailed Results Table & Mobile Cards */}
                   <div className="space-y-3">
                     <h4 className="font-semibold text-base text-slate-900 flex items-center gap-2">
                       <ClipboardList className="w-4 h-4 text-primary" />
                       <span>Detailed SOP Results</span>
                     </h4>
-                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    {/* Mobile Cards (< md) */}
+                    <div className="md:hidden space-y-2.5">
+                      {selectedResult.template?.questions.map((q, index) => {
+                        const score = selectedResult.evaluation?.questionScores[q.id] || 0;
+                        const isCorrect = score > 0;
+                        const answer = selectedResult.submission.answers[q.id];
+                        const formatAnswer = (ans: any) => {
+                          if (ans === undefined || ans === null) return '-';
+                          if (typeof ans === 'string') return ans;
+                          if (Array.isArray(ans)) return ans.join(', ');
+                          if (typeof ans === 'object' && ans.name) return `File: ${ans.name}`;
+                          return String(ans);
+                        };
+                        return (
+                          <div key={q.id} className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs font-mono font-semibold text-slate-500">Q{index + 1}</span>
+                              <span className={cn(
+                                "inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border",
+                                isCorrect ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-rose-50 text-rose-700 border-rose-200"
+                              )}>
+                                {isCorrect ? 'Correct' : 'Wrong'}
+                              </span>
+                            </div>
+                            <p className="text-sm font-medium text-slate-900 break-words">{q.text}</p>
+                            <div className="text-xs bg-slate-50 p-2.5 rounded-lg border border-slate-200/80 space-y-1">
+                              <p className="text-slate-500 font-semibold uppercase tracking-wider text-[10px]">Employee Answer</p>
+                              <p className="text-slate-800 break-words">{formatAnswer(answer)}</p>
+                            </div>
+                            {selectedResult.evaluation?.questionComments[q.id] && (
+                              <p className="text-xs text-slate-500 italic break-words">
+                                Comment: {selectedResult.evaluation.questionComments[q.id]}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Table (>= md) */}
+                    <div className="hidden md:block border border-slate-200 rounded-xl overflow-hidden">
                       <table className="w-full text-left text-sm border-collapse">
                         <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase tracking-wider">
                           <tr>
@@ -1064,15 +1223,17 @@ export default function MyAssessments() {
               )}
 
               {resultLifecycleSummary && (
-                <AuditLifecyclePanel
-                  summary={resultLifecycleSummary}
-                  compact
-                  title="Report Audit Trail (Changes & Activities)"
-                />
+                <Suspense fallback={<div className="p-4 text-xs text-slate-500">Loading audit trail...</div>}>
+                  <LazyAuditLifecyclePanel
+                    summary={resultLifecycleSummary}
+                    compact
+                    title="Report Audit Trail (Changes & Activities)"
+                  />
+                </Suspense>
               )}
             </div>
 
-            <div className="px-6 py-4 bg-slate-50/80 border-t border-slate-200 flex flex-wrap justify-end items-center gap-2.5">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 pb-safe bg-slate-50/80 border-t border-slate-200 flex flex-wrap justify-end items-center gap-2 sm:gap-2.5 shrink-0">
               <button 
                 type="button"
                 onClick={() => {
@@ -1080,7 +1241,7 @@ export default function MyAssessments() {
                   setModalExtraData(null);
                   setResultLifecycleSummary(null);
                 }}
-                className="h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] sm:min-h-0 h-10 sm:h-9 px-4 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 max-sm:flex-1"
               >
                 Close
               </button>
@@ -1101,7 +1262,7 @@ export default function MyAssessments() {
                     }
                   }}
                   disabled={exportingAuditPdf}
-                  className="h-9 inline-flex items-center gap-2 px-4 bg-sky-600 text-white rounded-lg text-sm font-medium hover:bg-sky-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="min-h-[44px] sm:min-h-0 h-10 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-sky-600 text-white rounded-lg text-sm font-medium hover:bg-sky-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 max-sm:flex-1"
                 >
                   {exportingAuditPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <History className="w-4 h-4" />}
                   <span>Final Audit Report PDF</span>
@@ -1113,7 +1274,7 @@ export default function MyAssessments() {
                     type="button"
                     onClick={() => handleDownloadIndividualReport(selectedResult, false)}
                     disabled={exporting}
-                    className="h-9 inline-flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                    className="min-h-[44px] sm:min-h-0 h-10 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 max-sm:flex-1"
                   >
                     {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
                     <span>Download PDF</span>
@@ -1122,7 +1283,7 @@ export default function MyAssessments() {
                     type="button"
                     onClick={() => handleDownloadIndividualReport(selectedResult, true)}
                     disabled={exporting}
-                    className="h-9 inline-flex items-center gap-2 px-4 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                    className="min-h-[44px] sm:min-h-0 h-10 sm:h-9 inline-flex items-center justify-center gap-2 px-4 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 max-sm:w-full"
                   >
                     {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileCheck2 className="w-4 h-4" />}
                     <span>Download Document with Final Audit Report</span>

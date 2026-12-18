@@ -8,6 +8,7 @@ import {
   deleteDoc, 
   query, 
   where, 
+  orderBy,
   addDoc,
   onSnapshot,
   Timestamp,
@@ -18,6 +19,8 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { environmentService } from './environmentService';
+import { startPerfTimer } from '../utils/perfMonitor';
+import { invalidateAuditLifecycleCache } from '../utils/auditReportCache';
 
 const inFlightAuditKeys = new Map<string, Promise<void>>();
 const completedAuditKeys = new Set<string>();
@@ -30,19 +33,123 @@ const REFERENCE_COLLECTIONS = new Set([
   'training_register_templates',
   'settings'
 ]);
-const REFERENCE_TTL_MS = 60_000;
-const TRANSACTION_TTL_MS = 8_000;
+const REFERENCE_TTL_MS = 10 * 60_000; // 10 minutes for reference/config collections
+const TRANSACTION_TTL_MS = 60_000;    // 60 seconds for transactional collections
+const SWR_MAX_AGE_MS = 15 * 60_000;   // 15 minutes max-age for sessionStorage SWR
+const MAX_SWR_JSON_CHARS = 200_000;   // Skip persisting collections with large binary/base64 payloads
+const READ_TIMEOUT_MS = 12_000;
 
 const docCache = new Map<string, { data: any; expiresAt: number }>();
 const inFlightDocs = new Map<string, Promise<any>>();
-const colCache = new Map<string, { data: any[]; expiresAt: number }>();
+const colCache = new Map<string, { data: any[]; expiresAt: number; savedAt: number }>();
+const filteredColCache = new Map<string, { data: any[]; expiresAt: number }>();
 const inFlightCols = new Map<string, Promise<any[]>>();
+const lastInvalidatedAt = new Map<string, number>();
+const dashboardSummaryCache = new Map<string, { data: any; expiresAt: number }>();
 const bootstrappedEnvs = new Set<string>();
 const bootstrappedRolesEnvs = new Set<string>();
 const inFlightBootstraps = new Map<string, Promise<void>>();
 
 function getTtlForPath(basePath: string): number {
   return REFERENCE_COLLECTIONS.has(basePath) ? REFERENCE_TTL_MS : TRANSACTION_TTL_MS;
+}
+
+function getSwrStorageKey(scopedColPath: string): string {
+  return `assesspro_swr:${scopedColPath}`;
+}
+
+function readSwrStorage(scopedColPath: string): { data: any[]; savedAt: number } | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem(getSwrStorageKey(scopedColPath));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.data) || typeof parsed.savedAt !== 'number') return null;
+    if (Date.now() - parsed.savedAt > SWR_MAX_AGE_MS) {
+      window.sessionStorage.removeItem(getSwrStorageKey(scopedColPath));
+      return null;
+    }
+    const invalidatedAt = lastInvalidatedAt.get(scopedColPath) || 0;
+    if (invalidatedAt > parsed.savedAt) {
+      window.sessionStorage.removeItem(getSwrStorageKey(scopedColPath));
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeSwrStorage(scopedColPath: string, data: any[], savedAt: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const serialized = JSON.stringify({ data, savedAt });
+    if (serialized.length > MAX_SWR_JSON_CHARS) return;
+    window.sessionStorage.setItem(getSwrStorageKey(scopedColPath), serialized);
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+function deleteSwrStorage(scopedColPath: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    window.sessionStorage.removeItem(getSwrStorageKey(scopedColPath));
+  } catch {}
+}
+
+function clearAllSwrStorage(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith('assesspro_swr:')) {
+        window.sessionStorage.removeItem(k);
+      }
+    }
+  } catch {}
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms = READ_TIMEOUT_MS, label = 'Firestore operation'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isRetryableFirestoreError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    msg.includes('timed out') ||
+    msg.includes('network')
+  );
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2, label = 'Firestore read'): Promise<T> {
+  let lastErr: any;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await withTimeout(fn(), READ_TIMEOUT_MS, label);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxRetries || !isRetryableFirestoreError(err)) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 function canDeleteTrainingRegisterLocally(): boolean {
@@ -367,10 +474,29 @@ export const firestoreService = {
     const scopedPath = environmentService.getScopedCollectionName(path);
     return collection(db, scopedPath);
   },
+
+  getDashboardSummaryCache<T>(key: string): T | null {
+    const scopedKey = `${environmentService.getEnvironmentId()}:${key}`;
+    const cached = dashboardSummaryCache.get(scopedKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    return null;
+  },
+
+  setDashboardSummaryCache<T>(key: string, data: T, ttlMs = TRANSACTION_TTL_MS): void {
+    const scopedKey = `${environmentService.getEnvironmentId()}:${key}`;
+    dashboardSummaryCache.set(scopedKey, { data, expiresAt: Date.now() + ttlMs });
+  },
+
   invalidateCache(path?: string, id?: string) {
     if (!path) {
       docCache.clear();
       colCache.clear();
+      filteredColCache.clear();
+      dashboardSummaryCache.clear();
+      clearAllSwrStorage();
+      invalidateAuditLifecycleCache();
       return;
     }
     if (path === 'settings') {
@@ -385,14 +511,29 @@ export const firestoreService = {
       return;
     }
     const scopedColPath = environmentService.getScopedCollectionName(path);
+    lastInvalidatedAt.set(scopedColPath, Date.now());
     colCache.delete(scopedColPath);
+    deleteSwrStorage(scopedColPath);
+    for (const k of Array.from(filteredColCache.keys())) {
+      if (k.startsWith(`${scopedColPath}|`)) filteredColCache.delete(k);
+    }
+    if (path !== 'notifications' && path !== 'mail') {
+      dashboardSummaryCache.clear();
+    }
     if (id) {
       docCache.delete(`${scopedColPath}/${id}`);
+      invalidateAuditLifecycleCache(id);
     } else {
       const prefix = `${scopedColPath}/`;
       for (const k of Array.from(docCache.keys())) {
         if (k.startsWith(prefix)) docCache.delete(k);
       }
+      if (path === 'auditLogs') {
+        invalidateAuditLifecycleCache();
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('assesspro:cache-invalidated', { detail: { path, id } }));
     }
   },
 
@@ -416,15 +557,18 @@ export const firestoreService = {
       }
     }
 
+    const endTimer = startPerfTimer('query', `getDocument:${path}/${id}`);
     const task = (async () => {
       try {
-        const docSnap = await getDoc(docRef);
+        const docSnap = await withRetry(() => getDoc(docRef), 2, `getDocument(${path}/${id})`);
         const result = docSnap.exists()
           ? ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T)
           : null;
         docCache.set(cacheKey, { data: result, expiresAt: Date.now() + getTtlForPath(path) });
+        endTimer({ cached: false, found: Boolean(result) });
         return result;
       } catch (error) {
+        endTimer({ error: true });
         handleFirestoreError(error, OperationType.GET, `${path}/${id}`);
         return null;
       } finally {
@@ -439,54 +583,150 @@ export const firestoreService = {
   async getCollection<T>(
     path: string,
     constraints: any[] = [],
-    options?: { forceRefresh?: boolean }
+    options?: { forceRefresh?: boolean; skipSwr?: boolean }
   ): Promise<T[]> {
     const colRef = this.resolveColRef(path);
     const isUnfiltered = constraints.length === 0;
     const cacheKey = colRef.path;
     const now = Date.now();
 
-    if (isUnfiltered && !options?.forceRefresh) {
-      const cached = colCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        return cached.data as T[];
+    const fetchFromServer = async (): Promise<T[]> => {
+      const endTimer = startPerfTimer('query', `getCollection:${path}${isUnfiltered ? '' : ':filtered'}`);
+      const task = (async () => {
+        try {
+          const q = isUnfiltered ? colRef : query(colRef, ...constraints);
+          const querySnapshot = await withRetry(
+            () => getDocs(q),
+            2,
+            `getCollection(${path})`
+          );
+          const rows = querySnapshot.docs.map(
+            (docSnap) => ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T)
+          );
+          const savedAt = Date.now();
+          if (isUnfiltered) {
+            colCache.set(cacheKey, { data: rows, expiresAt: savedAt + getTtlForPath(path), savedAt });
+            writeSwrStorage(cacheKey, rows, savedAt);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('assesspro:cache-updated', { detail: { path, scopedPath: cacheKey, count: rows.length } })
+              );
+            }
+          }
+          endTimer({ count: rows.length });
+          return rows;
+        } catch (error) {
+          endTimer({ error: true });
+          handleFirestoreError(error, OperationType.LIST, path);
+          return [];
+        } finally {
+          if (isUnfiltered) {
+            inFlightCols.delete(cacheKey);
+          }
+        }
+      })();
+
+      if (isUnfiltered) {
+        inFlightCols.set(cacheKey, task);
       }
+      return task;
+    };
+
+    if (isUnfiltered && !options?.forceRefresh) {
+      const memCached = colCache.get(cacheKey);
+      if (memCached && memCached.expiresAt > now) {
+        return memCached.data as T[];
+      }
+
+      // Check stale-while-revalidate (memory stale entry or sessionStorage entry)
+      if (!options?.skipSwr) {
+        const swrEntry = memCached && now - memCached.savedAt <= SWR_MAX_AGE_MS
+          ? memCached
+          : readSwrStorage(cacheKey);
+        if (swrEntry) {
+          // Serve immediately and refresh in background if not already refreshing
+          if (!inFlightCols.has(cacheKey)) {
+            void fetchFromServer().catch(() => {});
+          }
+          return swrEntry.data as T[];
+        }
+      }
+
       const pending = inFlightCols.get(cacheKey);
       if (pending) {
         return (await pending) as T[];
       }
     }
 
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const task = (async () => {
-      try {
-        const q = isUnfiltered ? colRef : query(colRef, ...constraints);
-        const querySnapshot = await getDocs(q);
-        const rows = querySnapshot.docs.map(
-          (docSnap) => ({ ...(docSnap.data() as Record<string, any>), id: docSnap.id } as T)
-        );
-        if (isUnfiltered) {
-          colCache.set(cacheKey, { data: rows, expiresAt: Date.now() + getTtlForPath(path) });
-        }
-        const elapsed = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-        if (elapsed > 400) {
-          console.info(`[Perf] firestore.getCollection(${path}${isUnfiltered ? '' : ', filtered'}) -> ${rows.length} docs in ${elapsed}ms`);
-        }
-        return rows;
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, path);
-        return [];
-      } finally {
-        if (isUnfiltered) {
-          inFlightCols.delete(cacheKey);
+    return fetchFromServer();
+  },
+
+  /**
+   * Indexed entity-scoped audit log fetch to avoid downloading the entire auditLogs collection.
+   * Uses composite index (entityId ASC, timestamp ASC) with automatic safe fallback if index is building.
+   */
+  async getAuditLogsForEntity<T = any>(
+    entityIds: string | string[],
+    options?: { limitCount?: number; forceRefresh?: boolean }
+  ): Promise<T[]> {
+    const ids = Array.from(
+      new Set((Array.isArray(entityIds) ? entityIds : [entityIds]).map((v) => String(v || '').trim()).filter(Boolean))
+    );
+    if (ids.length === 0) return [];
+
+    const colRef = this.resolveColRef('auditLogs');
+    const scopedColPath = colRef.path;
+    const sortedIds = [...ids].sort();
+    const cacheKey = `${scopedColPath}|entity|${sortedIds.join(',')}`;
+    const limitCount = options?.limitCount || 150;
+    const now = Date.now();
+
+    if (!options?.forceRefresh) {
+      const cached = filteredColCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.data as T[];
+      }
+    }
+
+    const endTimer = startPerfTimer('query', `getAuditLogsForEntity(${sortedIds.join(',')})`);
+    try {
+      const perIdResults = await Promise.all(
+        sortedIds.map(async (id) => {
+          try {
+            const snap = await withRetry(
+              () => getDocs(query(colRef, where('entityId', '==', id), orderBy('timestamp', 'asc'), limit(limitCount))),
+              1,
+              `auditLogs.entity(${id})`
+            );
+            return snap.docs.map((d) => ({ ...(d.data() as Record<string, any>), id: d.id }));
+          } catch (err: any) {
+            // Safe fallback if composite index is still provisioning
+            if (err?.code === 'failed-precondition' || String(err?.message || '').toLowerCase().includes('index')) {
+              const snap = await getDocs(query(colRef, where('entityId', '==', id), limit(limitCount)));
+              return snap.docs.map((d) => ({ ...(d.data() as Record<string, any>), id: d.id }));
+            }
+            throw err;
+          }
+        })
+      );
+
+      const dedup = new Map<string, any>();
+      for (const rows of perIdResults) {
+        for (const r of rows) {
+          dedup.set(r.id, r);
         }
       }
-    })();
-
-    if (isUnfiltered) {
-      inFlightCols.set(cacheKey, task);
+      const merged = Array.from(dedup.values()).sort(
+        (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+      );
+      filteredColCache.set(cacheKey, { data: merged, expiresAt: Date.now() + TRANSACTION_TTL_MS });
+      endTimer({ count: merged.length });
+      return merged as T[];
+    } catch (error) {
+      endTimer({ error: true });
+      console.warn('getAuditLogsForEntity failed, returning empty list:', error);
+      return [];
     }
-    return task;
   },
 
   async createDocument<T>(path: string, data: any, id?: string): Promise<string> {
@@ -545,6 +785,28 @@ export const firestoreService = {
       this.invalidateCache(path, id);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `${path}/${id}`);
+    }
+  },
+
+  async deleteDocumentsBatch(path: string, ids: string[]): Promise<number> {
+    const cleanIds = Array.from(new Set(ids.filter(Boolean)));
+    if (cleanIds.length === 0) return 0;
+    if (path === 'training_registers' && !canDeleteTrainingRegisterLocally()) {
+      throw new Error('Forbidden: Only Super Admin and HR Admin can delete training registers.');
+    }
+    try {
+      for (let i = 0; i < cleanIds.length; i += 450) {
+        const batch = writeBatch(db);
+        for (const id of cleanIds.slice(i, i + 450)) {
+          batch.delete(this.resolveDocRef(path, id));
+        }
+        await batch.commit();
+      }
+      this.invalidateCache(path);
+      return cleanIds.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${path}/batch`);
+      return 0;
     }
   },
 
@@ -674,14 +936,7 @@ export const firestoreService = {
 
         const colRef = this.resolveColRef('auditLogs');
 
-        // 1. Check whether an identical auditKey already exists in the collection
-        const existingByKey = await getDocs(query(colRef, where('auditKey', '==', auditKey), limit(1)));
-        if (!existingByKey.empty) {
-          completedAuditKeys.add(auditKey);
-          return;
-        }
-
-        // 2. Atomic Firestore transaction on deterministic eventId doc reference
+        // Atomic Firestore transaction on deterministic eventId doc reference (1 roundtrip)
         const auditDocRef = doc(colRef, eventId);
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(auditDocRef);

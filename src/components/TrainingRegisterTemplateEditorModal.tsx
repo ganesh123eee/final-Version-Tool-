@@ -125,31 +125,31 @@ export const TrainingRegisterTemplateEditorModal: React.FC<TrainingRegisterTempl
       role="dialog"
       aria-modal="true"
       aria-labelledby="trg-template-cfg-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
     >
-      <div className="bg-white w-full max-w-2xl rounded-xl shadow-xl border border-slate-200 flex flex-col max-h-[90vh] overflow-hidden">
+      <div className="bg-white w-full sm:max-w-2xl rounded-t-2xl sm:rounded-xl shadow-xl border border-slate-200 flex flex-col max-h-[92dvh] sm:max-h-[90dvh] overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50/80">
-          <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 bg-slate-50/80 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-lg bg-primary/10 border border-primary/15 text-primary flex items-center justify-center shrink-0">
               <FileCheck className="w-4 h-4" />
             </div>
-            <div>
-              <h3 id="trg-template-cfg-title" className="font-semibold text-base text-slate-900">Configure Training Register Template</h3>
-              <p className="text-xs text-slate-600">Standardized header, footer, metadata &amp; recipient workflows</p>
+            <div className="min-w-0">
+              <h3 id="trg-template-cfg-title" className="font-semibold text-base text-slate-900 truncate">Configure Training Register Template</h3>
+              <p className="text-xs text-slate-600 truncate">Standardized header, footer, metadata &amp; recipient workflows</p>
             </div>
           </div>
           <button
             onClick={onClose}
             aria-label="Close template settings modal"
-            className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-500 hover:text-slate-900 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Body Form */}
-        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-6">
+        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto touch-scroll p-4 sm:p-6 space-y-6">
           {/* Template Identification */}
           <div className="space-y-4">
             <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-2">
@@ -220,8 +220,8 @@ export const TrainingRegisterTemplateEditorModal: React.FC<TrainingRegisterTempl
             </div>
 
             {/* Live Footer Preview */}
-            <div className="bg-slate-50 p-3 rounded-lg border border-dashed border-slate-300 text-xs text-slate-600 flex items-center justify-between font-mono">
-              <span>{formData.documentCode || 'OPS-TRG-REG'} {formData.version || 'V1.1.3'} | Date: {formData.effectiveDate || '27-Jul-2026'}</span>
+            <div className="bg-slate-50 p-3 rounded-lg border border-dashed border-slate-300 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 font-mono">
+              <span className="break-words">{formData.documentCode || 'OPS-TRG-REG'} {formData.version || 'V1.1.3'} | Date: {formData.effectiveDate || '27-Jul-2026'}</span>
               <span className="font-semibold text-slate-900">{formData.confidentialText || 'Confidential'}</span>
               <span>Page 1 of 1</span>
             </div>
@@ -352,11 +352,11 @@ export const TrainingRegisterTemplateEditorModal: React.FC<TrainingRegisterTempl
         </form>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2.5 px-6 py-4 border-t border-slate-200 bg-slate-50/80">
+        <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 px-4 sm:px-6 py-3.5 sm:py-4 pb-safe border-t border-slate-200 bg-slate-50/80 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 h-10 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
+            className="min-h-[44px] sm:min-h-0 px-4 h-10 text-sm font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
           >
             Cancel
           </button>
@@ -364,7 +364,7 @@ export const TrainingRegisterTemplateEditorModal: React.FC<TrainingRegisterTempl
             type="button"
             disabled={isSaving}
             onClick={handleSubmit}
-            className="inline-flex items-center gap-2 px-5 h-10 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-2 px-5 h-10 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
             {isSaving ? 'Saving...' : 'Save Template Settings'}

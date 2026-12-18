@@ -1,10 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Search, Filter, Download, UserPlus, Mail, Shield, Trash2, Edit2, X, AlertCircle, Plus, Send, Key } from 'lucide-react';
 import { toast } from 'sonner';
 import { firestoreService } from '../services/firestoreService';
 import { User, Department, UserRole, RoleDefinition } from '../types';
 import { cn, formatDateTime } from '../lib/utils';
 import { useAuth } from '../contexts/AuthContext';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { PaginationBar } from '../components/PaginationBar';
+import { startPerfTimer } from '../utils/perfMonitor';
 
 export default function UserManagement() {
   const { user: currentUser, hasPermission, isAdmin, branding } = useAuth();
@@ -16,6 +19,9 @@ export default function UserManagement() {
   const [availableRoles, setAvailableRoles] = useState<RoleDefinition[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearch = useDebouncedValue(searchTerm, 300);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [deleteConfirmUid, setDeleteConfirmUid] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isDeptModalOpen, setIsDeptModalOpen] = useState(false);
@@ -125,6 +131,7 @@ export default function UserManagement() {
   };
 
   const loadData = async () => {
+    const endPerf = startPerfTimer('page', 'UserManagement');
     setLoading(true);
     try {
       const [u, d, r] = await Promise.all([
@@ -135,8 +142,10 @@ export default function UserManagement() {
       setUsers(u);
       setDepartments(d);
       setAvailableRoles(r);
+      endPerf({ users: u.length, departments: d.length });
     } catch (err) {
       console.error('Error loading data:', err);
+      endPerf({ error: true });
     } finally {
       setLoading(false);
     }
@@ -145,6 +154,10 @@ export default function UserManagement() {
   useEffect(() => {
     loadData();
   }, []);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [debouncedSearch]);
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -208,6 +221,7 @@ export default function UserManagement() {
             body: JSON.stringify({
               to: newUser.email,
               subject: `Welcome to ${portalName} - Your Account Credentials`,
+              background: true,
               html: `
                 <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: 0 auto; padding: 40px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff; color: #1e293b;">
                   <div style="text-align: center; margin-bottom: 30px;">
@@ -444,6 +458,7 @@ export default function UserManagement() {
         body: JSON.stringify({
           to: user.email,
           subject: `${portalName} - Your Password has been Updated`,
+          background: true,
           html: `
             <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: 0 auto; padding: 40px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff; color: #1e293b;">
               <div style="text-align: center; margin-bottom: 30px;">
@@ -480,7 +495,7 @@ export default function UserManagement() {
       });
 
       const result = await response.json();
-      if (result.status === 'ok') {
+      if (result.status === 'ok' || result.status === 'accepted') {
         toast.success(`Password reset successfully. New password sent to ${user.email}`, { id: toastId });
         setResetPasswordUser(null);
         setManualPassword('');
@@ -497,11 +512,33 @@ export default function UserManagement() {
     }
   };
 
-  const filteredUsers = users.filter(u => 
-    u.displayName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    u.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    (u.employeeId && u.employeeId.toLowerCase().includes(searchTerm.toLowerCase()))
+  const departmentsById = useMemo(
+    () => new Map(departments.map((d) => [d.id, d])),
+    [departments]
   );
+
+  const rolesById = useMemo(
+    () => new Map(availableRoles.map((r) => [r.id, r])),
+    [availableRoles]
+  );
+
+  const filteredUsers = useMemo(() => {
+    const q = debouncedSearch.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        u.displayName.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        (u.employeeId && u.employeeId.toLowerCase().includes(q))
+    );
+  }, [users, debouncedSearch]);
+
+  const paginatedUsers = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredUsers.length / pageSize));
+    const safePage = Math.min(Math.max(1, currentPage), totalPages);
+    const start = (safePage - 1) * pageSize;
+    return filteredUsers.slice(start, start + pageSize);
+  }, [filteredUsers, currentPage, pageSize]);
 
   if (!canManageUsers) {
     return (
@@ -524,12 +561,12 @@ export default function UserManagement() {
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">User Management</h1>
           <p className="text-sm text-slate-500 mt-1">Manage employee roles, departments, and access levels.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
           {(canManageUsers || canManageDepts) && (
             <button 
               type="button"
               onClick={() => setIsDeptModalOpen(true)}
-              className="h-10 flex items-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+              className="min-h-[44px] sm:min-h-0 h-11 sm:h-10 flex items-center justify-center gap-2 px-4 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
             >
               <Plus className="w-4 h-4" />
               <span>Add Department</span>
@@ -552,7 +589,7 @@ export default function UserManagement() {
                 });
                 setIsModalOpen(true);
               }}
-              className="h-10 flex items-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
+              className="min-h-[44px] sm:min-h-0 h-11 sm:h-10 flex items-center justify-center gap-2 px-4 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors"
             >
               <UserPlus className="w-4 h-4" />
               <span>Add User</span>
@@ -567,21 +604,21 @@ export default function UserManagement() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="user-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between shrink-0">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden max-h-[92dvh] sm:max-h-[90vh] flex flex-col">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between shrink-0">
               <h2 id="user-modal-title" className="text-lg font-semibold text-slate-900">{editingUser ? 'Edit User' : 'Add New User'}</h2>
               <button
                 type="button"
                 aria-label="Close modal"
                 onClick={() => setIsModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleAddUser} className="p-6 space-y-4 overflow-y-auto">
+            <form onSubmit={handleAddUser} className="p-4 sm:p-6 space-y-4 overflow-y-auto pb-safe">
               {error && (
                 <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-sm rounded-lg flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -726,14 +763,14 @@ export default function UserManagement() {
                 <button 
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="flex-1 h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button 
                   type="submit"
                   disabled={isSubmitting}
-                  className="flex-1 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {isSubmitting ? (
                     <>
@@ -756,21 +793,21 @@ export default function UserManagement() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-dept-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden max-h-[92dvh] flex flex-col pb-safe">
+            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between shrink-0">
               <h2 id="add-dept-modal-title" className="text-lg font-semibold text-slate-900">Add Department</h2>
               <button
                 type="button"
                 aria-label="Close modal"
                 onClick={() => setIsDeptModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleAddDept} className="p-6 space-y-4">
+            <form onSubmit={handleAddDept} className="p-4 sm:p-6 space-y-4 overflow-y-auto">
               <div className="space-y-1.5">
                 <label htmlFor="quick-dept-name" className="text-sm font-medium text-slate-700">Department Name</label>
                 <input 
@@ -797,14 +834,14 @@ export default function UserManagement() {
                 <button 
                   type="button"
                   onClick={() => setIsDeptModalOpen(false)}
-                  className="flex-1 h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button 
                   type="submit"
                   disabled={isSubmitting}
-                  className="flex-1 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {isSubmitting ? (
                     <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
@@ -826,7 +863,7 @@ export default function UserManagement() {
               type="text"
               aria-label="Search users"
               placeholder="Search by name, email or employee ID..."
-              className="w-full h-10 pl-9 pr-4 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors"
+              className="w-full h-11 sm:h-10 pl-9 pr-4 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
             />
@@ -834,13 +871,157 @@ export default function UserManagement() {
           <button
             type="button"
             aria-label="Filter users"
-            className="h-10 w-10 inline-flex items-center justify-center bg-white border border-slate-200 rounded-lg text-slate-500 hover:bg-slate-50 transition-colors shrink-0"
+            className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 h-11 w-11 sm:h-10 sm:w-10 inline-flex items-center justify-center bg-white border border-slate-200 rounded-lg text-slate-500 hover:bg-slate-50 transition-colors shrink-0"
           >
             <Filter className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="overflow-x-auto max-h-[68vh]">
+        {/* Mobile Stacked Cards (< md) */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {loading && users.length === 0 ? (
+            Array.from({ length: 4 }).map((_, idx) => (
+              <div key={idx} className="p-4 space-y-3 animate-pulse">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 bg-slate-200 rounded-full shrink-0" />
+                  <div className="space-y-1.5 flex-1">
+                    <div className="h-4 w-36 bg-slate-200 rounded" />
+                    <div className="h-3 w-44 bg-slate-100 rounded" />
+                  </div>
+                </div>
+                <div className="h-9 w-full bg-slate-100 rounded-lg" />
+              </div>
+            ))
+          ) : paginatedUsers.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500">
+              No users found.
+            </div>
+          ) : (
+            paginatedUsers.map((user, index) => {
+              const rowNum = (currentPage - 1) * pageSize + index + 1;
+              const targetIsSuperAdmin = Boolean(user.roles?.includes('super_admin') || user.role === 'super_admin');
+              const canModifyTarget = canManageUsers && (!targetIsSuperAdmin || isAdmin);
+              const canDeleteTarget = canModifyTarget && user.uid !== currentUser?.uid;
+              return (
+                <div key={user.uid} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 bg-blue-50 border border-blue-200 rounded-full flex items-center justify-center text-primary font-semibold text-sm shrink-0">
+                        {user.displayName.charAt(0)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[11px] font-mono text-slate-400 tabular-nums">#{rowNum}</span>
+                          <p className="text-sm font-semibold text-slate-900 break-words">{user.displayName}</p>
+                        </div>
+                        <p className="text-xs text-slate-500 break-all mt-0.5">{user.email}</p>
+                      </div>
+                    </div>
+                    <span className={cn(
+                      "inline-flex items-center px-2 py-0.5 rounded-full border text-[11px] font-medium uppercase tracking-wider shrink-0",
+                      user.status === 'active'
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                        : "bg-slate-50 text-slate-700 border-slate-200"
+                    )}>
+                      {user.status}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                    {user.employeeId && (
+                      <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium border border-blue-200">
+                        {user.employeeId}
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                      {departmentsById.get(user.departmentId || '')?.name || 'Unassigned'}
+                    </span>
+                    {(user.roles || (user.role ? [user.role] : [])).map((roleId) => {
+                      const roleDef = rolesById.get(roleId);
+                      return (
+                        <span key={roleId} className="inline-flex items-center gap-1 bg-slate-50 px-2 py-0.5 rounded-md border border-slate-200 text-[11px] font-medium text-slate-700">
+                          <Shield className={cn(
+                            "w-3 h-3",
+                            roleId === 'super_admin' ? "text-rose-500" : 
+                            roleId === 'hr_admin' ? "text-blue-500" : 
+                            roleId === 'quality_management' ? "text-emerald-500" : "text-slate-400"
+                          )} />
+                          {roleDef?.name || roleId.replace('_', ' ')}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button 
+                      type="button"
+                      onClick={() => handleSendTestEmail(user.email)}
+                      className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded-lg text-slate-600 hover:text-blue-600 transition-colors"
+                      title="Send Test Email"
+                      aria-label={`Send test email to ${user.displayName}`}
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                    {canModifyTarget && (
+                      <button 
+                        type="button"
+                        onClick={() => {
+                          setResetPasswordUser(user);
+                          setResetPasswordMode('auto');
+                          setManualPassword('');
+                        }}
+                        className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center bg-slate-50 hover:bg-amber-50 border border-slate-200 rounded-lg text-slate-600 hover:text-amber-600 transition-colors"
+                        title="Reset Password"
+                        aria-label={`Reset password for ${user.displayName}`}
+                      >
+                        <Key className="w-4 h-4" />
+                      </button>
+                    )}
+                    {canModifyTarget && (
+                      <button 
+                        type="button"
+                        onClick={() => {
+                          setEditingUser(user);
+                          setNewUser({
+                            email: user.email,
+                            displayName: user.displayName,
+                            employeeId: user.employeeId || '',
+                            password: user.password || '',
+                            roles: user.roles || (user.role ? [user.role] : ['employee']),
+                            departmentId: user.departmentId || '',
+                            designation: user.designation || '',
+                            status: user.status
+                          });
+                          setIsModalOpen(true);
+                        }}
+                        className="min-h-[44px] px-3 inline-flex items-center justify-center gap-1.5 bg-slate-50 hover:bg-blue-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:text-primary transition-colors"
+                        title="Edit User"
+                        aria-label={`Edit ${user.displayName}`}
+                      >
+                        <Edit2 className="w-4 h-4" />
+                        <span>Edit</span>
+                      </button>
+                    )}
+                    {canDeleteTarget && (
+                      <button 
+                        type="button"
+                        onClick={() => initiateDeleteUser(user.uid)}
+                        className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg text-rose-600 transition-colors"
+                        title="Delete User"
+                        aria-label={`Delete ${user.displayName}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (md+) */}
+        <div className="hidden md:block overflow-x-auto max-h-[68vh]">
           <table className="w-full text-left border-collapse">
             <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs border-b border-slate-200">
               <tr className="text-slate-500 text-xs uppercase tracking-wider">
@@ -853,10 +1034,24 @@ export default function UserManagement() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredUsers.map((user, index) => (
+              {loading && users.length === 0 ? (
+                Array.from({ length: 6 }).map((_, idx) => (
+                  <tr key={idx} className="animate-pulse">
+                    <td className="px-6 py-4"><div className="h-4 w-6 mx-auto bg-slate-200 rounded" /></td>
+                    <td className="px-6 py-4"><div className="flex items-center gap-3"><div className="w-9 h-9 bg-slate-200 rounded-full" /><div className="space-y-1.5"><div className="h-4 w-36 bg-slate-200 rounded" /><div className="h-3 w-44 bg-slate-100 rounded" /></div></div></td>
+                    <td className="px-6 py-4"><div className="h-5 w-24 bg-slate-200 rounded" /></td>
+                    <td className="px-6 py-4"><div className="h-4 w-28 bg-slate-200 rounded" /></td>
+                    <td className="px-6 py-4"><div className="h-5 w-16 bg-slate-200 rounded-full" /></td>
+                    <td className="px-6 py-4"><div className="h-7 w-24 bg-slate-200 rounded" /></td>
+                  </tr>
+                ))
+              ) : (
+                paginatedUsers.map((user, index) => {
+                  const rowNum = (currentPage - 1) * pageSize + index + 1;
+                  return (
                 <tr key={user.uid} className="hover:bg-slate-50/80 transition-colors group">
                   <td className="px-6 py-4 text-sm font-medium text-slate-500 text-center tabular-nums">
-                    {index + 1}
+                    {rowNum}
                   </td>
                   <td className="px-6 py-4">
                     <div className="flex items-center gap-3">
@@ -879,7 +1074,7 @@ export default function UserManagement() {
                   <td className="px-6 py-4">
                     <div className="flex flex-wrap gap-1.5">
                       {(user.roles || (user.role ? [user.role] : [])).map((roleId) => {
-                        const roleDef = availableRoles.find(r => r.id === roleId);
+                        const roleDef = rolesById.get(roleId);
                         return (
                           <div key={roleId} className="flex items-center gap-1 bg-slate-50 px-2 py-0.5 rounded-md border border-slate-200">
                             <Shield className={cn(
@@ -895,7 +1090,7 @@ export default function UserManagement() {
                     </div>
                   </td>
                   <td className="px-6 py-4 text-sm text-slate-600">
-                    {departments.find(d => d.id === user.departmentId)?.name || 'Unassigned'}
+                    {departmentsById.get(user.departmentId || '')?.name || 'Unassigned'}
                   </td>
                   <td className="px-6 py-4">
                     <span className={cn(
@@ -978,10 +1173,23 @@ export default function UserManagement() {
                     })()}
                   </td>
                 </tr>
-              ))}
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          currentPage={currentPage}
+          totalItems={filteredUsers.length}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setCurrentPage(1);
+          }}
+          itemLabel="users"
+        />
       </div>
 
       {/* Delete User Confirmation Modal */}
@@ -990,10 +1198,10 @@ export default function UserManagement() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-user-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-            <div className="p-6 text-center space-y-4">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden pb-safe">
+            <div className="p-5 sm:p-6 text-center space-y-4">
               <div className="w-12 h-12 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-center mx-auto">
                 <Trash2 className="w-6 h-6 text-rose-600" />
               </div>
@@ -1012,6 +1220,7 @@ export default function UserManagement() {
                   <input
                     id="delete-user-code"
                     type="text"
+                    inputMode="numeric"
                     value={enteredCode}
                     onChange={(e) => setEnteredCode(e.target.value)}
                     placeholder="Enter 6-digit code"
@@ -1021,7 +1230,7 @@ export default function UserManagement() {
                   <button 
                     type="button"
                     onClick={() => initiateDeleteUser(deleteConfirmUid)}
-                    className="text-xs font-medium text-primary hover:underline"
+                    className="text-xs font-medium text-primary hover:underline py-1"
                   >
                     Resend Code
                   </button>
@@ -1037,7 +1246,7 @@ export default function UserManagement() {
                     setVerificationCode(null);
                     setEnteredCode('');
                   }}
-                  className="flex-1 h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
@@ -1045,7 +1254,7 @@ export default function UserManagement() {
                   type="button"
                   onClick={() => handleDeleteUser(deleteConfirmUid)}
                   disabled={isVerifyingDelete && enteredCode.length !== 6 || isSubmitting}
-                  className="flex-1 h-10 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-rose-600 text-white rounded-lg text-sm font-medium hover:bg-rose-700 transition-colors disabled:opacity-50"
                 >
                   {isSubmitting ? "Deleting..." : "Delete User"}
                 </button>
@@ -1061,25 +1270,25 @@ export default function UserManagement() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="reset-password-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs p-0 sm:p-4"
         >
-          <div className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden">
-            <div className="p-6 space-y-5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
+          <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-xl border border-slate-200 shadow-xl overflow-hidden pb-safe">
+            <div className="p-5 sm:p-6 space-y-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-3 min-w-0">
                   <div className="w-10 h-10 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-center shrink-0">
                     <Key className="w-5 h-5 text-amber-600" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h2 id="reset-password-modal-title" className="text-lg font-semibold text-slate-900">Reset Password</h2>
-                    <p className="text-xs text-slate-500">{resetPasswordUser.displayName}</p>
+                    <p className="text-xs text-slate-500 truncate">{resetPasswordUser.displayName}</p>
                   </div>
                 </div>
                 <button 
                   type="button"
                   aria-label="Close modal"
                   onClick={() => setResetPasswordUser(null)}
-                  className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                  className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -1092,7 +1301,7 @@ export default function UserManagement() {
                     aria-pressed={resetPasswordMode === 'auto'}
                     onClick={() => setResetPasswordMode('auto')}
                     className={cn(
-                      "flex-1 py-1.5 text-xs font-medium rounded-md transition-colors",
+                      "flex-1 min-h-[40px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-medium rounded-md transition-colors",
                       resetPasswordMode === 'auto' ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"
                     )}
                   >
@@ -1103,7 +1312,7 @@ export default function UserManagement() {
                     aria-pressed={resetPasswordMode === 'manual'}
                     onClick={() => setResetPasswordMode('manual')}
                     className={cn(
-                      "flex-1 py-1.5 text-xs font-medium rounded-md transition-colors",
+                      "flex-1 min-h-[40px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-medium rounded-md transition-colors",
                       resetPasswordMode === 'manual' ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"
                     )}
                   >
@@ -1120,7 +1329,7 @@ export default function UserManagement() {
                       value={manualPassword}
                       onChange={(e) => setManualPassword(e.target.value)}
                       placeholder="Enter new password"
-                      className="w-full h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none font-mono"
+                      className="w-full h-11 sm:h-10 px-3 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none font-mono"
                     />
                   </div>
                 ) : (
@@ -1134,7 +1343,7 @@ export default function UserManagement() {
                 <button 
                   type="button"
                   onClick={() => setResetPasswordUser(null)}
-                  className="flex-1 h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 border border-slate-200 bg-white text-slate-700 rounded-lg text-sm font-medium hover:bg-slate-50 transition-colors"
                 >
                   Cancel
                 </button>
@@ -1142,7 +1351,7 @@ export default function UserManagement() {
                   type="button"
                   onClick={() => handleResetPassword(resetPasswordUser, resetPasswordMode === 'manual' ? manualPassword : undefined)}
                   disabled={resetPasswordMode === 'manual' && !manualPassword}
-                  className="flex-1 h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                  className="flex-1 min-h-[44px] sm:min-h-0 h-11 sm:h-10 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
                 >
                   Update Password
                 </button>

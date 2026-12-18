@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy, useCallback } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, Link, useLocation, useNavigate } from 'react-router-dom';
-import { Toaster } from 'sonner';
+import { Toaster, toast } from 'sonner';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { 
   LayoutDashboard, 
@@ -22,10 +22,11 @@ import {
   Info,
   ArrowLeft,
   BookOpen,
-  ShieldAlert
+  ShieldAlert,
+  Download
 } from 'lucide-react';
 import { cn, formatDate } from './lib/utils';
-import { firestoreService, query, where, orderBy, limit } from './services/firestoreService';
+import { firestoreService, where, orderBy, limit } from './services/firestoreService';
 import { notificationService, isNotificationUnread, NotificationRecord } from './services/notificationService';
 import { BrandLogo } from './components/BrandLogo';
 import { Permission } from './types';
@@ -48,6 +49,71 @@ const MyAssessments = lazy(() => import('./pages/MyAssessments'));
 const BrandingSettings = lazy(() => import('./pages/BrandingSettings'));
 const TrainingRegisterList = lazy(() => import('./pages/TrainingRegisterList'));
 const TrainingRegisterDetail = lazy(() => import('./pages/TrainingRegisterDetail'));
+
+const prefetchedRouteTimestamps = new Map<string, number>();
+
+function prefetchRoute(to: string) {
+  const now = Date.now();
+  const last = prefetchedRouteTimestamps.get(to) || 0;
+  if (now - last < 30_000) return;
+  prefetchedRouteTimestamps.set(to, now);
+
+  switch (to) {
+    case '/':
+      void import('./pages/Dashboard');
+      void firestoreService.getCollection('assignments').catch(() => {});
+      void firestoreService.getCollection('submissions').catch(() => {});
+      break;
+    case '/my-assessments':
+      void import('./pages/MyAssessments');
+      void firestoreService.getCollection('assignments').catch(() => {});
+      void firestoreService.getCollection('templates').catch(() => {});
+      break;
+    case '/training-registers':
+      void import('./pages/TrainingRegisterList');
+      void firestoreService.getCollection('training_registers').catch(() => {});
+      break;
+    case '/templates':
+      void import('./pages/TemplateList');
+      void firestoreService.getCollection('templates').catch(() => {});
+      void firestoreService.getCollection('departments').catch(() => {});
+      break;
+    case '/assignments':
+      void import('./pages/AssignmentList');
+      void firestoreService.getCollection('assignments').catch(() => {});
+      void firestoreService.getCollection('users').catch(() => {});
+      break;
+    case '/submissions':
+      void import('./pages/SubmissionList');
+      void firestoreService.getCollection('submissions').catch(() => {});
+      void firestoreService.getCollection('reviews').catch(() => {});
+      break;
+    case '/users':
+      void import('./pages/UserManagement');
+      void firestoreService.getCollection('users').catch(() => {});
+      break;
+    case '/roles':
+      void import('./pages/RoleManagement');
+      void firestoreService.getCollection('roles').catch(() => {});
+      break;
+    case '/departments':
+      void import('./pages/DepartmentManagement');
+      void firestoreService.getCollection('departments').catch(() => {});
+      break;
+    case '/branding':
+      void import('./pages/BrandingSettings');
+      break;
+    case '/audit-logs':
+      void import('./pages/AuditLogs');
+      void firestoreService.getCollection('users').catch(() => {});
+      break;
+    case '/reports':
+      void import('./pages/Reports');
+      void firestoreService.getCollection('users').catch(() => {});
+      void firestoreService.getCollection('departments').catch(() => {});
+      break;
+  }
+}
 
 const RouteLoader = () => (
   <div className="flex items-center justify-center min-h-[320px]">
@@ -74,6 +140,8 @@ const SidebarItem = ({
   <Link
     to={to}
     onClick={onClick}
+    onMouseEnter={() => prefetchRoute(to)}
+    onFocus={() => prefetchRoute(to)}
     aria-current={active ? 'page' : undefined}
     className={cn(
       "flex items-center gap-3 px-3 py-2 text-sm font-medium transition-colors rounded-lg",
@@ -87,7 +155,15 @@ const SidebarItem = ({
   </Link>
 );
 
-const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
+const SidebarContent = ({
+  onClose,
+  canInstallPwa,
+  onInstallPwa
+}: {
+  onClose?: () => void;
+  canInstallPwa?: boolean;
+  onInstallPwa?: () => void;
+}) => {
   const { user, isAdmin, isHR, isReviewer, isQM, branding, hasPermission } = useAuth();
   const location = useLocation();
 
@@ -105,7 +181,7 @@ const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 -mr-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg lg:hidden transition-colors"
+            className="min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center p-1.5 -mr-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg lg:hidden transition-colors"
             aria-label="Close navigation menu"
             title="Close menu"
           >
@@ -157,7 +233,17 @@ const SidebarContent = ({ onClose }: { onClose?: () => void }) => {
         )}
       </nav>
 
-      <div className="p-3 border-t border-slate-200 shrink-0">
+      <div className="p-3 pb-safe border-t border-slate-200 shrink-0 space-y-2">
+        {canInstallPwa && onInstallPwa && (
+          <button
+            type="button"
+            onClick={onInstallPwa}
+            className="lg:hidden w-full min-h-[44px] px-3 py-2 rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary/15 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>Install AssessPro App</span>
+          </button>
+        )}
         <div className="flex items-center gap-3 px-3 py-2.5 rounded-lg bg-slate-50 border border-slate-200/80">
           <div className="w-8 h-8 bg-primary/10 text-primary rounded-full flex items-center justify-center shrink-0 text-xs font-semibold">
             {user?.displayName ? user.displayName.charAt(0).toUpperCase() : <UserIcon className="w-4 h-4" />}
@@ -182,6 +268,34 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const optimisticallyReadIdsRef = useRef<Set<string>>(new Set());
 
+  const fetchUnreadNotifications = useCallback(async () => {
+    if (!user?.uid) return;
+    try {
+      let rows: NotificationRecord[];
+      try {
+        rows = await firestoreService.getCollection<NotificationRecord>('notifications', [
+          where('userId', '==', user.uid),
+          where('isRead', '==', false),
+          orderBy('createdAt', 'desc'),
+          limit(50)
+        ]);
+      } catch {
+        rows = await firestoreService.getCollection<NotificationRecord>('notifications', [
+          where('userId', '==', user.uid),
+          orderBy('createdAt', 'desc'),
+          limit(50)
+        ]);
+      }
+      const unread = rows
+        .filter((n) => isNotificationUnread(n) && !optimisticallyReadIdsRef.current.has(n.id))
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      setNotifications(unread);
+      setUnreadCount(unread.length);
+    } catch (err) {
+      console.warn('Notification fetch failed:', err);
+    }
+  }, [user?.uid]);
+
   useEffect(() => {
     optimisticallyReadIdsRef.current.clear();
     setNotifications([]);
@@ -190,26 +304,33 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
 
     if (!user?.uid) return;
 
-    const unsubscribe = firestoreService.subscribeToCollection<NotificationRecord>(
-      'notifications',
-      [where('userId', '==', user.uid), orderBy('createdAt', 'desc'), limit(100)],
-      (data) => {
-        const unread = data.filter(
-          (n) => isNotificationUnread(n) && !optimisticallyReadIdsRef.current.has(n.id)
-        );
-        setNotifications(unread);
-        setUnreadCount(unread.length);
+    void fetchUnreadNotifications();
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchUnreadNotifications();
       }
-    );
+    }, 45_000);
+
+    const onRefreshEvent = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchUnreadNotifications();
+      }
+    };
+    window.addEventListener('assesspro:notifications-changed', onRefreshEvent);
+    window.addEventListener('focus', onRefreshEvent);
 
     return () => {
-      unsubscribe();
+      window.clearInterval(intervalId);
+      window.removeEventListener('assesspro:notifications-changed', onRefreshEvent);
+      window.removeEventListener('focus', onRefreshEvent);
       optimisticallyReadIdsRef.current.clear();
     };
-  }, [user?.uid]);
+  }, [user?.uid, fetchUnreadNotifications]);
 
   const handleNotificationClick = async (n: NotificationRecord) => {
     if (!user?.uid) return;
+    const prevList = notifications;
     optimisticallyReadIdsRef.current.add(n.id);
     setNotifications((prev) => {
       const next = prev.filter((item) => item.id !== n.id);
@@ -219,17 +340,22 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
     setShowNotifications(false);
     try {
       await notificationService.markAsRead(n.id, user.uid);
+      if (n.link) {
+        navigate(n.link);
+      }
     } catch (err) {
       console.error('Failed to mark notification as read:', err);
-    }
-    if (n.link) {
-      navigate(n.link);
+      optimisticallyReadIdsRef.current.delete(n.id);
+      setNotifications(prevList);
+      setUnreadCount(prevList.length);
+      toast.error('Could not update notification status.');
     }
   };
 
   const markAllAsRead = async () => {
     if (!user?.uid || markingAllRead || notifications.length === 0) return;
-    const ids = notifications.map((n) => n.id);
+    const prevList = notifications;
+    const ids = prevList.map((n) => n.id);
     ids.forEach((id) => optimisticallyReadIdsRef.current.add(id));
     setMarkingAllRead(true);
     setNotifications([]);
@@ -238,6 +364,10 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
       await notificationService.markAllAsRead(ids, user.uid);
     } catch (err) {
       console.error('Failed to mark all notifications as read:', err);
+      ids.forEach((id) => optimisticallyReadIdsRef.current.delete(id));
+      setNotifications(prevList);
+      setUnreadCount(prevList.length);
+      toast.error('Could not mark notifications as read.');
     } finally {
       setMarkingAllRead(false);
     }
@@ -260,13 +390,13 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
     `${branding.appName} Portal`;
 
   return (
-    <header className="h-14 border-b border-slate-200 bg-white/95 backdrop-blur-xs flex items-center justify-between px-4 sm:px-6 lg:px-8 relative shrink-0 z-20">
-      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+    <header className="min-h-14 pt-safe border-b border-slate-200 bg-white/95 backdrop-blur-xs flex items-center justify-between px-3 sm:px-6 lg:px-8 relative shrink-0 z-20">
+      <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
         {/* Mobile menu toggle hamburger */}
         <button 
           type="button"
           onClick={onOpenMobileMenu}
-          className="p-2 -ml-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg lg:hidden transition-colors shrink-0"
+          className="min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center p-2 -ml-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg lg:hidden transition-colors shrink-0"
           aria-label="Open navigation menu"
           title="Open Menu"
         >
@@ -277,16 +407,16 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
           <button 
             type="button"
             onClick={() => navigate(-1)}
-            className="h-8 px-2.5 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg transition-colors group flex items-center gap-1.5 shrink-0"
+            className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 sm:h-8 px-2.5 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg transition-colors group flex items-center justify-center gap-1.5 shrink-0"
             title="Go Back"
             aria-label="Go back"
           >
-            <ArrowLeft className="w-3.5 h-3.5 text-slate-500 group-hover:text-slate-900 transition-transform group-hover:-translate-x-0.5" />
+            <ArrowLeft className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-500 group-hover:text-slate-900 transition-transform group-hover:-translate-x-0.5" />
             <span className="text-xs font-medium text-slate-600 group-hover:text-slate-900 hidden sm:inline">Back</span>
           </button>
         )}
         
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
           <BrandLogo area="nav" size="xs" className="lg:hidden shrink-0" />
           <div className="flex items-center gap-2 min-w-0">
             <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate">
@@ -300,19 +430,19 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
         </div>
       </div>
 
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
         <div className="relative">
           <button 
             type="button"
             onClick={() => setShowNotifications(!showNotifications)}
             aria-label="Notifications"
             aria-expanded={showNotifications}
-            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors relative"
+            className="min-w-[44px] min-h-[44px] lg:min-w-0 lg:min-h-0 flex items-center justify-center p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors relative"
             title="Notifications"
           >
             <Bell className="w-[18px] h-[18px]" />
             {unreadCount > 0 && (
-              <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 bg-destructive text-destructive-foreground text-[10px] font-semibold rounded-full flex items-center justify-center border-2 border-white tabular-nums">
+              <span className="absolute top-1.5 right-1.5 lg:top-1 lg:right-1 min-w-[16px] h-4 px-1 bg-destructive text-destructive-foreground text-[10px] font-semibold rounded-full flex items-center justify-center border-2 border-white tabular-nums">
                 {unreadCount}
               </span>
             )}
@@ -321,30 +451,41 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
           {showNotifications && (
             <>
               <div 
-                className="fixed inset-0 z-40" 
+                className="fixed inset-0 z-40 max-sm:bg-slate-950/25" 
                 onClick={() => setShowNotifications(false)}
               />
-              <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
+              <div className="sm:absolute sm:right-0 sm:mt-2 sm:w-80 max-sm:fixed max-sm:inset-x-3 max-sm:top-16 max-sm:w-auto bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/80">
                   <h3 className="font-semibold text-sm text-slate-900">Notifications</h3>
-                  {unreadCount > 0 && (
-                    <button 
+                  <div className="flex items-center gap-2">
+                    {unreadCount > 0 && (
+                      <button 
+                        type="button"
+                        disabled={markingAllRead}
+                        onClick={markAllAsRead}
+                        className="text-xs text-primary hover:underline font-medium disabled:opacity-50 disabled:cursor-not-allowed py-1"
+                      >
+                        {markingAllRead ? 'Marking...' : 'Mark all as read'}
+                      </button>
+                    )}
+                    <button
                       type="button"
-                      disabled={markingAllRead}
-                      onClick={markAllAsRead}
-                      className="text-xs text-primary hover:underline font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+                      onClick={() => setShowNotifications(false)}
+                      aria-label="Close notifications"
+                      className="sm:hidden min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/60"
                     >
-                      {markingAllRead ? 'Marking...' : 'Mark all as read'}
+                      <X className="w-4 h-4" />
                     </button>
-                  )}
+                  </div>
                 </div>
-                <div className="max-h-96 overflow-y-auto">
+                <div className="max-h-[65dvh] sm:max-h-96 overflow-y-auto touch-scroll">
                   {notifications.length > 0 ? (
                     <div className="divide-y divide-slate-100">
                       {notifications.map((n) => (
-                        <div 
+                        <button
+                          type="button"
                           key={n.id} 
-                          className="p-3.5 hover:bg-slate-50 transition-colors cursor-pointer flex gap-3 bg-primary/5"
+                          className="w-full text-left p-3.5 min-h-[44px] hover:bg-slate-50 transition-colors cursor-pointer flex gap-3 bg-primary/5"
                           onClick={() => handleNotificationClick(n)}
                         >
                           <div className={cn(
@@ -358,11 +499,11 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
                              <Info className="w-4 h-4" />}
                           </div>
                           <div className="flex-1 min-w-0">
-                            <p className="text-sm text-slate-900 font-semibold">{n.title}</p>
-                            <p className="text-xs text-slate-500 line-clamp-2 mt-0.5">{n.message}</p>
+                            <p className="text-sm text-slate-900 font-semibold break-words">{n.title}</p>
+                            <p className="text-xs text-slate-500 line-clamp-2 mt-0.5 break-words">{n.message}</p>
                             <p className="text-[11px] text-slate-400 mt-1 tabular-nums">{formatDate(n.createdAt)}</p>
                           </div>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   ) : (
@@ -377,17 +518,20 @@ const Header = ({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) => {
           )}
         </div>
 
-        <div className="hidden md:flex items-center gap-2 pl-2 border-l border-slate-200">
-          <div className="w-7 h-7 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-700">
+        <div className="flex items-center gap-2 pl-1.5 sm:pl-2 border-l border-slate-200">
+          <div
+            className="w-8 h-8 md:w-7 md:h-7 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-700 shrink-0"
+            title={user?.displayName || 'User'}
+          >
             {user?.displayName ? user.displayName.charAt(0).toUpperCase() : <UserIcon className="w-3.5 h-3.5" />}
           </div>
-          <span className="text-xs font-medium text-slate-700 max-w-[140px] truncate">{user?.displayName}</span>
+          <span className="hidden md:inline text-xs font-medium text-slate-700 max-w-[140px] truncate">{user?.displayName}</span>
         </div>
 
         <button 
           type="button"
           onClick={logout}
-          className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
           title="Logout"
           aria-label="Logout"
         >
@@ -412,7 +556,7 @@ const ProtectedRoute = ({
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-slate-50">
+      <div className="flex items-center justify-center h-dvh bg-slate-50">
         <div className="flex flex-col items-center gap-3">
           <div className="w-8 h-8 border-2 border-slate-200 border-t-primary rounded-full animate-spin" />
           <p className="text-sm font-medium text-slate-500">Loading workspace...</p>
@@ -457,12 +601,58 @@ const ProtectedRoute = ({
 
 const MainLayout = ({ children }: { children: React.ReactNode }) => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
   const location = useLocation();
 
   // Close mobile drawer automatically when route changes
   useEffect(() => {
     setIsMobileMenuOpen(false);
   }, [location.pathname]);
+
+  // Listen for browser PWA install prompt (Android Chrome / Chromium)
+  useEffect(() => {
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const handleInstalled = () => setDeferredInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!deferredInstallPrompt) return;
+    try {
+      await deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+    } catch {
+      // ignore
+    } finally {
+      setDeferredInstallPrompt(null);
+      setIsMobileMenuOpen(false);
+    }
+  };
+
+  // Keep focused mobile form controls cleanly visible above virtual keyboard
+  useEffect(() => {
+    const handleFocusIn = (e: FocusEvent) => {
+      if (window.innerWidth >= 1024) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        window.setTimeout(() => {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 280);
+      }
+    };
+    document.addEventListener('focusin', handleFocusIn);
+    return () => document.removeEventListener('focusin', handleFocusIn);
+  }, []);
 
   // Lock background scrolling on mobile while drawer is active
   useEffect(() => {
@@ -477,9 +667,9 @@ const MainLayout = ({ children }: { children: React.ReactNode }) => {
   }, [isMobileMenuOpen]);
 
   return (
-    <div className="flex h-screen bg-slate-50 text-slate-900 overflow-hidden">
+    <div className="flex h-dvh bg-slate-50 text-slate-900 overflow-hidden">
       {/* Desktop Sidebar: Always visible on large screens (lg:) */}
-      <aside className="hidden lg:flex flex-col w-64 h-screen border-r border-slate-200 bg-card text-card-foreground shrink-0">
+      <aside className="hidden lg:flex flex-col w-64 h-dvh border-r border-slate-200 bg-card text-card-foreground shrink-0">
         <SidebarContent />
       </aside>
 
@@ -495,17 +685,21 @@ const MainLayout = ({ children }: { children: React.ReactNode }) => {
       {/* Mobile Slide-in Drawer */}
       <div 
         className={cn(
-          "fixed inset-y-0 left-0 z-50 w-72 max-w-[85vw] h-screen bg-card text-card-foreground shadow-xl flex flex-col border-r border-slate-200 lg:hidden transition-transform duration-200 ease-out",
+          "fixed inset-y-0 left-0 z-50 w-72 max-w-[85vw] h-dvh pt-safe bg-card text-card-foreground shadow-xl flex flex-col border-r border-slate-200 lg:hidden transition-transform duration-200 ease-out",
           isMobileMenuOpen ? "translate-x-0" : "-translate-x-full pointer-events-none"
         )}
       >
-        <SidebarContent onClose={() => setIsMobileMenuOpen(false)} />
+        <SidebarContent
+          onClose={() => setIsMobileMenuOpen(false)}
+          canInstallPwa={Boolean(deferredInstallPrompt)}
+          onInstallPwa={handleInstallPwa}
+        />
       </div>
 
       {/* Main Content: Takes 100% full screen width on mobile! */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <Header onOpenMobileMenu={() => setIsMobileMenuOpen(true)} />
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+        <main className="flex-1 overflow-y-auto overflow-x-clip touch-scroll p-3.5 sm:p-6 lg:p-8 pb-safe">
           {children}
         </main>
       </div>

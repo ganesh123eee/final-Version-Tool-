@@ -234,7 +234,7 @@ export default function AssignmentForm() {
             await fetch('/api/send-email', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(emailData),
+              body: JSON.stringify({ ...emailData, background: true }),
             });
           } catch (error) {
             console.error('Failed to trigger email sending:', error);
@@ -804,18 +804,19 @@ export default function AssignmentForm() {
                   <input
                     id="assign-attempt-limit"
                     type="number"
+                    inputMode="numeric"
                     min="1"
                     max="10"
                     value={formData.attemptLimit}
                     onChange={e => setFormData({ ...formData, attemptLimit: parseInt(e.target.value) })}
-                    className="w-full h-10 pl-9 pr-3 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 tabular-nums outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
+                    className="w-full h-11 sm:h-10 pl-9 pr-3 bg-white border border-slate-200 rounded-lg text-base sm:text-sm text-slate-900 tabular-nums outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
                   />
                 </div>
                 <p className="text-[11px] text-slate-500">Number of times the employee can attempt this test.</p>
               </div>
 
-              <div className="pt-3 border-t border-slate-100 space-y-3">
-                <label className="flex items-center gap-2.5 cursor-pointer group">
+              <div className="pt-3 border-t border-slate-100 space-y-2 sm:space-y-3">
+                <label className="flex items-center gap-2.5 min-h-[40px] sm:min-h-0 cursor-pointer group">
                   <input
                     type="checkbox"
                     checked={formData.allowRetest}
@@ -824,7 +825,7 @@ export default function AssignmentForm() {
                   />
                   <span className="text-sm font-medium text-slate-700 group-hover:text-slate-900 transition-colors">Allow Re-assessment</span>
                 </label>
-                <label className="flex items-center gap-2.5 cursor-pointer group">
+                <label className="flex items-center gap-2.5 min-h-[40px] sm:min-h-0 cursor-pointer group">
                   <input
                     type="checkbox"
                     checked={formData.randomizeQuestions}
@@ -833,7 +834,7 @@ export default function AssignmentForm() {
                   />
                   <span className="text-sm font-medium text-slate-700 group-hover:text-slate-900 transition-colors">Shuffle questions</span>
                 </label>
-                <label className="flex items-center gap-2.5 cursor-pointer group">
+                <label className="flex items-center gap-2.5 min-h-[40px] sm:min-h-0 cursor-pointer group">
                   <input
                     type="checkbox"
                     checked={formData.notificationEnabled}
@@ -849,7 +850,7 @@ export default function AssignmentForm() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full h-11 bg-primary text-primary-foreground rounded-xl text-sm font-semibold shadow-xs hover:bg-primary/90 transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+            className="w-full min-h-[48px] sm:min-h-0 sm:h-11 bg-primary text-primary-foreground rounded-xl text-sm font-semibold shadow-xs hover:bg-primary/90 transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
           >
             {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
             <span>Confirm Assignment</span>
